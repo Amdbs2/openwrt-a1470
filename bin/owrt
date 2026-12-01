@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Lance une commande dans le conteneur de construction OpenWrt.
+#   bin/owrt make menuconfig
+#   bin/owrt make -j"$(nproc)" V=s
+# Sans argument : shell interactif.
+# OWRT_SRC : arbre OpenWrt (défaut ~/dev/openwrt). OWRT_IMAGE : image podman.
+set -euo pipefail
+
+src="${OWRT_SRC:-$HOME/dev/openwrt}"
+image="${OWRT_IMAGE:-localhost/routeur-owrt:trixie}"
+
+[ -d "$src" ] || { echo "arbre OpenWrt introuvable : $src" >&2; exit 1; }
+[ $# -gt 0 ] || set -- bash
+
+tty=()
+[ -t 0 ] && [ -t 1 ] && tty=(-it)
+
+# label=disable : évite de ré-étiqueter SELinux tout l'arbre monté.
+exec podman run --rm "${tty[@]}" \
+    --userns=keep-id \
+    --security-opt label=disable \
+    -v "$src":/src \
+    -w /src \
+    "$image" "$@"

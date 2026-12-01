@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Borne A1470 : met en service les deux points d'accès au démarrage (jalon J9).
+# Ne fait rien sans /etc/a1470-wifi/actif (réglage gardé par a1470-config).
+# Le travail est dans /usr/sbin/a1470-wifi, lancé en arrière-plan après un
+# délai : la borne répond en SSH avant que le pilote soit chargé.
+START=99
+STOP=10
+
+start() {
+	[ -f /etc/a1470-wifi/actif ] || return 0
+	( /usr/sbin/a1470-wifi demarre 2>&1 | logger -t a1470-wifi ) &
+}
+
+stop() {
+	/usr/sbin/a1470-wifi arrete 2>&1 | logger -t a1470-wifi
+}

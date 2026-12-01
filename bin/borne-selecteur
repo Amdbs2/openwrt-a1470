@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Pose du sélecteur sur la borne, sans console série (ADR 0005).
+# À lancer pendant que la borne tourne sous le firmware Apple (bin/tc-ssh).
+#
+#   bin/borne-selecteur etat      lecture seule : état des partitions
+#   bin/borne-selecteur repete    répète sur flash1 l'écriture prévue pour flash0
+#   bin/borne-selecteur ecrit     efface flash1 et y écrit le sélecteur
+#   bin/borne-selecteur bascule --pied-de-flash0
+#                                 POINT DE NON-RETOUR : met à zéro le pied de
+#                                 flash0 ; l'amorceur lancera flash1 désormais
+#   bin/borne-selecteur reecrit   après la bascule : remplace le sélecteur
+#   bin/borne-selecteur linux-maj sous OpenWrt : remplace sélecteur + Linux
+#
+# Ordre imposé : etat, repete, ecrit, bascule. Chaque étape relit la flash et
+# compare les empreintes ; au moindre écart elle s'arrête sans rien écrire de
+# plus. Seules flash1 et le dernier secteur de flash0 sont écrits. Jamais
+# flash4 (amorceur), jamais `flashctl unlock`.
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+# BORNE_DUMPS : dossier de la sauvegarde (flash0.bin … flash4.bin, SHA256SUMS) ; défaut dumps/sauvegarde
+[ -d "$here/dumps/sauvegarde" ] && defdumps="$here/dumps/sauvegarde" || defdumps="$here/dumps/sauvegarde"
+dumps="${BORNE_DUMPS:-$defdumps}"
+sel="${BORNE_SEL:-$here/dumps/selecteur}"   # BORNE_SEL : autre jeu d'images (candidat)
+etat="$sel/etat-borne"          # jalons franchis (fichiers vides)
+ssh="${BORNE_SSH:-$here/bin/tc-ssh}"        # BORNE_SSH : fausse borne des essais
+
+SECT=223                        # 0xDF0000 / 0x10000 : dernier secteur d'une banque
+
+die() { echo "borne-selecteur : $*" >&2; exit 1; }
+dit() { printf '%s\n' "$*"; }
+
+sha_fichier() { sha256sum "$1" | cut -d' ' -f1; }
+sha_attendu() { awk -v f="$2" '$2 == f { print $1 }' "$1"; }
+# Empreinte d'une partition, calculée sur la borne
+sha_borne() {
+    "$ssh" "/bin/dd if=/dev/r$1.raw bs=65536 2>/dev/null | openssl dgst -sha256" \
+        | awk '{ print $NF }'
+}
+# Dernier secteur d'une banque, rapatrié
+secteur_borne() {
+    "$ssh" "/bin/dd if=/dev/r$1.raw bs=65536 skip=$SECT count=1 2>/dev/null"
+}
+
+[ -f "$dumps/SHA256SUMS" ] || die "dumps de référence absents ($dumps)"
+for f in flash1-selecteur.bin flash0-pied-zero.bin flash0-pied-apple.bin SHA256SUMS; do
+    [ -f "$sel/$f" ] || die "$sel/$f absent : lancer outillage/selecteur/construit.py"
+done
+(cd "$sel" && sha256sum --quiet -c SHA256SUMS) || die "fichiers du sélecteur altérés"
+mkdir -p "$etat"
+
+apple="$(sha_attendu "$dumps/SHA256SUMS" flash0.bin)"
+amorceur="$(sha_attendu "$dumps/SHA256SUMS" flash4.bin)"
+nvram="$(sha_attendu "$dumps/SHA256SUMS" flash3.bin)"
+selecteur="$(sha_fichier "$sel/flash1-selecteur.bin")"
+# Système lancé sans appui : mot 0x3C de l'en-tête de l'image (1 = Linux)
+if [ "$(od -An -tu4 -j 60 -N 4 "$sel/flash1-selecteur.bin" | tr -d ' ')" = 1 ]; then
+    choix="Linux sans appui, Apple bouton reset tenu pendant le clignotement vert"
+else
+    choix="Apple sans appui, Linux bouton reset tenu pendant le clignotement vert"
+fi
+# L'image doit avoir passé le banc (marque écrite par outillage/selecteur/banc.sh)
+exige_banc() {
+    [ "$(cat "$sel/banc-ok" 2>/dev/null)" = "$selecteur" ] ||
+        die "image non passée au banc d'émulation : lancer outillage/selecteur/banc.sh $sel"
+}
+# flash0 (ou flash1 d'origine) avec les 8 octets du pied à zéro
+pied_zero="$( { head -c $((SECT * 65536)) "$dumps/flash0.bin"; cat "$sel/flash0-pied-zero.bin"; } | sha256sum | cut -d' ' -f1)"
+
+nomme() {
+    case "$1" in
+        "$apple") echo "firmware Apple d'origine, pied valide" ;;
+        "$pied_zero") echo "firmware Apple, pied à zéro (banque ignorée par l'amorceur)" ;;
+        "$selecteur") echo "sélecteur" ;;
+        *) echo "CONTENU INCONNU ($1)" ;;
+    esac
+}
+
+releve() {
+    s4="$(sha_borne flash4)"; s3="$(sha_borne flash3)"
+    s0="$(sha_borne flash0)"; s1="$(sha_borne flash1)"
+    dit "flash4 (amorceur) : $([ "$s4" = "$amorceur" ] && echo intact || echo "MODIFIÉ ($s4)")"
+    dit "flash3 (NVRAM)    : $([ "$s3" = "$nvram" ] && echo intacte || echo "MODIFIÉE ($s3)")"
+    dit "flash0 (primaire) : $(nomme "$s0")"
+    dit "flash1 (second.)  : $(nomme "$s1")"
+}
+exige_amorceur() {
+    [ "$s4" = "$amorceur" ] || die "flash4 diffère du dump : on arrête tout"
+    [ "$s3" = "$nvram" ] || die "flash3 diffère du dump : on arrête tout"
+}
+
+case "${1:-}" in
+etat)
+    releve
+    if [ "$s0" = "$apple" ]; then
+        dit "→ l'amorceur lance flash0 : Apple, directement."
+    elif [ "$s1" = "$selecteur" ]; then
+        dit "→ l'amorceur lance flash1 : le sélecteur ($choix)."
+    else
+        dit "→ ÉTAT NON PRÉVU : ne pas couper le courant avant d'avoir compris."
+    fi
+    ;;
+
+repete)
+    releve; exige_amorceur
+    [ "$s0" = "$apple" ] || die "flash0 n'est pas dans son état d'origine"
+    [ "$s1" = "$apple" ] || die "flash1 n'est plus dans son état d'origine : la répétition n'a de sens que sur la copie Apple"
+    dit "Répétition : écriture du bloc « pied à zéro » sur le dernier secteur de flash1…"
+    "$ssh" "/bin/dd of=/dev/rflash1.raw ibs=4096 obs=65536 seek=$SECT" \
+        < "$sel/flash0-pied-zero.bin" || dit "(dd a rendu une erreur)"
+    r1="$(sha_borne flash1)"; r0="$(sha_borne flash0)"; r4="$(sha_borne flash4)"
+    [ "$r4" = "$amorceur" ] || die "flash4 A CHANGÉ : ne plus rien écrire, ne pas couper le courant"
+    [ "$r0" = "$apple" ] || die "flash0 A CHANGÉ pendant la répétition : ne plus rien écrire"
+    if [ "$r1" = "$pied_zero" ]; then
+        dit "flash1 : $(nomme "$r1")"
+        dit "Répétition réussie : le même dd fera exactement cela sur flash0."
+        : > "$etat/repete"
+    else
+        secteur_borne flash1 > "$sel/repetition-secteur-relu.bin"
+        die "résultat inattendu sur flash1 ($r1) ; secteur relu dans $sel/repetition-secteur-relu.bin. flash0 est intacte : Apple démarre toujours. Ne pas aller plus loin."
+    fi
+    ;;
+
+ecrit)
+    [ -f "$etat/repete" ] || die "lancer d'abord : bin/borne-selecteur repete"
+    exige_banc
+    releve; exige_amorceur
+    [ "$s0" = "$apple" ] || die "flash0 n'est pas dans son état d'origine"
+    dit "Effacement de flash1 puis écriture du sélecteur (14 Mio, quelques minutes)…"
+    "$ssh" "/sbin/flashctl /dev/rflash1.raw erase </dev/null && /bin/dd of=/dev/rflash1.raw ibs=4096 obs=65536" \
+        < "$sel/flash1-selecteur.bin" || dit "(la commande a rendu une erreur)"
+    r1="$(sha_borne flash1)"; r0="$(sha_borne flash0)"; r4="$(sha_borne flash4)"; r3="$(sha_borne flash3)"
+    [ "$r4" = "$amorceur" ] || die "flash4 A CHANGÉ : ne plus rien écrire, ne pas couper le courant"
+    [ "$r3" = "$nvram" ] || die "flash3 A CHANGÉ : ne plus rien écrire"
+    [ "$r0" = "$apple" ] || die "flash0 A CHANGÉ : ne plus rien écrire"
+    [ "$r1" = "$selecteur" ] || die "flash1 relue différente de l'image ($r1). flash0 est intacte : Apple démarre toujours. Relancer « ecrit »."
+    dit "flash1 : sélecteur écrit et relu, empreinte conforme. flash0, flash3, flash4 intactes."
+    dit "Rien ne change encore au démarrage : flash0 est valide, Apple démarre directement."
+    : > "$etat/ecrit"
+    ;;
+
+bascule)
+    [ "${2:-}" = "--pied-de-flash0" ] || die "confirmer par : bin/borne-selecteur bascule --pied-de-flash0"
+    [ -f "$etat/ecrit" ] || die "lancer d'abord : bin/borne-selecteur ecrit"
+    releve; exige_amorceur
+    [ "$s1" = "$selecteur" ] || die "flash1 ne contient pas le sélecteur attendu"
+    [ "$s0" = "$apple" ] || die "flash0 n'est pas dans son état d'origine"
+    dit "Bascule : mise à zéro du pied de flash0 (un bloc de 64 Kio)…"
+    "$ssh" "/bin/dd of=/dev/rflash0.raw ibs=4096 obs=65536 seek=$SECT" \
+        < "$sel/flash0-pied-zero.bin" || dit "(dd a rendu une erreur)"
+    r0="$(sha_borne flash0)"; r1="$(sha_borne flash1)"; r4="$(sha_borne flash4)"; r3="$(sha_borne flash3)"
+    [ "$r4" = "$amorceur" ] || die "flash4 A CHANGÉ : ne pas couper le courant"
+    [ "$r3" = "$nvram" ] || dit "ATTENTION : flash3 a changé ($r3)"
+    [ "$r1" = "$selecteur" ] || die "flash1 A CHANGÉ ($r1) : ne pas couper le courant"
+    dit "flash0 : $(nomme "$r0")"
+    if [ "$r0" = "$pied_zero" ]; then
+        dit "Bascule faite. Au prochain démarrage l'amorceur lance le sélecteur."
+        dit "Au prochain démarrage : $choix. Suite : docs/install.md, section 6 (essayer les deux chemins)."
+        : > "$etat/bascule"
+    elif [ "$r0" = "$apple" ]; then
+        dit "L'écriture n'a rien changé : flash0 est intacte, Apple démarre directement."
+    else
+        secteur_borne flash0 > "$sel/bascule-secteur-relu.bin"
+        die "flash0 dans un état non prévu ; secteur relu dans $sel/bascule-secteur-relu.bin. NE PAS COUPER LE COURANT avant analyse."
+    fi
+    ;;
+
+reecrit)
+    # Mise à jour du sélecteur une fois la bascule faite. flash0 n'est plus
+    # un secours : tant que flash1 n'est pas relue conforme, ne pas couper.
+    exige_banc
+    releve; exige_amorceur
+    [ "$s0" = "$pied_zero" ] || die "flash0 n'est pas dans l'état « pied à zéro » : utiliser « ecrit »"
+    dit "Réécriture de flash1 (14 Mio). NE PAS COUPER LE COURANT avant le verdict."
+    "$ssh" "/sbin/flashctl /dev/rflash1.raw erase </dev/null && /bin/dd of=/dev/rflash1.raw ibs=4096 obs=65536" \
+        < "$sel/flash1-selecteur.bin" || dit "(la commande a rendu une erreur)"
+    r1="$(sha_borne flash1)"; r0="$(sha_borne flash0)"; r4="$(sha_borne flash4)"; r3="$(sha_borne flash3)"
+    [ "$r4" = "$amorceur" ] || die "flash4 A CHANGÉ : ne pas couper le courant"
+    [ "$r3" = "$nvram" ] || dit "ATTENTION : flash3 a changé ($r3)"
+    [ "$r0" = "$pied_zero" ] || dit "ATTENTION : flash0 a changé ($r0)"
+    [ "$r1" = "$selecteur" ] || die "flash1 relue différente de l'image ($r1). NE PAS COUPER LE COURANT : relancer « reecrit »."
+    dit "flash1 : nouveau sélecteur écrit et relu, empreinte conforme. Redémarrage possible."
+    ;;
+
+linux-maj)
+    # Sous OpenWrt (image du sélecteur) : remplace la seule partition
+    # « selecteur » (sélecteur + Linux). Les réglages et la copie Apple ne
+    # sont pas touchés. L'image doit avoir la même disposition.
+    exige_banc
+    lx="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=10 root@${OWRT_HOST:-192.168.2.1}"
+    taille="$($lx 'cat /sys/class/mtd/$(sed -n "s/^\(mtd[0-9]*\):.*\"selecteur\"$/\1/p" /proc/mtd)/size')" \
+        || die "OpenWrt injoignable, ou pas de partition « selecteur »"
+    [ "$taille" -gt 0 ] 2>/dev/null || die "partition « selecteur » introuvable"
+    part="$sel/partition-selecteur.bin"
+    head -c "$taille" "$sel/flash1-selecteur.bin" > "$part"
+    # Le reste de l'image doit déjà être sur la borne (copie Apple, pied)
+    reste="$(tail -c +$((taille + 393216 + 1)) "$sel/flash1-selecteur.bin" | sha256sum | cut -d' ' -f1)"
+    sur_borne="$($lx 'cat /dev/mtd$(sed -n "s/^mtd\([0-9]*\):.*\"apple-copie\"$/\1/p" /proc/mtd)ro /dev/mtd$(sed -n "s/^mtd\([0-9]*\):.*\"bank-footer\"$/\1/p" /proc/mtd)ro | sha256sum | cut -d" " -f1')"
+    [ "$reste" = "$sur_borne" ] || die "la copie Apple de la borne diffère de celle de l'image : utiliser « reecrit » sous Apple"
+    want="$(sha_fichier "$part")"
+    $lx 'cat > /tmp/sel.bin' < "$part"
+    [ "$($lx 'sha256sum /tmp/sel.bin | cut -d" " -f1')" = "$want" ] || die "transfert corrompu, rien n'a été écrit"
+    dit "Écriture de la partition « selecteur » ($taille octets). NE PAS COUPER LE COURANT avant le verdict."
+    $lx 'mtd -q write /tmp/sel.bin selecteur; rm -f /tmp/sel.bin' || dit "(mtd a rendu une erreur)"
+    got="$($lx 'cat /dev/mtd$(sed -n "s/^mtd\([0-9]*\):.*\"selecteur\"$/\1/p" /proc/mtd)ro | sha256sum | cut -d" " -f1')"
+    [ "$got" = "$want" ] || die "partition relue différente ($got). NE PAS COUPER LE COURANT : relancer « linux-maj »."
+    dit "Partition « selecteur » écrite et relue, empreinte conforme. Redémarrage possible."
+    ;;
+
+*)
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

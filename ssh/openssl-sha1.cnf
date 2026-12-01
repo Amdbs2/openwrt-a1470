@@ -1,0 +1,6 @@
+# Autorise les signatures SHA-1 (clé d'hôte ssh-rsa de la Time Capsule)
+# pour le seul processus ssh lancé par bin/tc-ssh, par-dessus la config système.
+.include /etc/pki/tls/openssl.cnf
+
+[evp_properties]
+rh-allow-sha1-signatures = yes

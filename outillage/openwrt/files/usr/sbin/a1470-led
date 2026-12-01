@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Borne A1470 : la LED de façade dit l'état de la borne, à la manière d'Apple.
+#   vert fixe          tout va bien (et, si le Wi-Fi est demandé, les deux
+#                      points d'accès sont en service)
+#   ambre clignotant   démarrage en cours : le Wi-Fi n'est pas encore monté
+#   ambre fixe         défaut : un point d'accès manque, le garde-fou de
+#                      puissance a coupé, ou le noyau a levé un avertissement
+#   vert clignotant    Wi-Fi arrêté à la demande (/tmp/a1470-wifi-non), ou
+#                      refusé parce que le démarrage précédent avait échoué
+# Lancé au démarrage (init.d/a1470-led, ou /etc/rc.local sur une image qui ne
+# l'a pas). Regarde l'état toutes les 10 s ; ne touche qu'aux deux LED.
+V=/sys/class/leds/green:status
+A=/sys/class/leds/amber:status
+DELAI_MAX=300	# secondes laissées au Wi-Fi pour monter avant de crier au défaut
+
+pose() {  # pose <led> fixe|clignote|eteint
+	case "$2" in
+	fixe)     echo none > $1/trigger; echo 1 > $1/brightness ;;
+	eteint)   echo none > $1/trigger; echo 0 > $1/brightness ;;
+	clignote) [ "$(sed 's/.*\[\(.*\)\].*/\1/' $1/trigger)" = timer ] ||
+	          { echo timer > $1/trigger; echo 500 > $1/delay_on; echo 500 > $1/delay_off; } ;;
+	esac
+}
+
+etat() {
+	# Le journal du noyau tourne : ce qu'on y a vu une fois est retenu dans /tmp.
+	grep -qE "WARNING: CPU: [0-9]|Oops|Internal error|BUG:" /tmp/a1470-led.dmesg && touch /tmp/a1470-led.noyau
+	grep -q "brcmsmac.*safety" /tmp/a1470-led.dmesg && touch /tmp/a1470-led.gardefou
+	grep -q "a1470-wifi: en service" /tmp/a1470-led.dmesg && touch /tmp/a1470-led.service
+	[ -f /tmp/a1470-led.noyau ] && { echo defaut; return; }
+	[ -f /etc/a1470-wifi/actif ] || { echo bon; return; }
+	[ -f /tmp/a1470-wifi-non ] && { echo arrete; return; }
+	[ -f /tmp/a1470-led.gardefou ] && { echo defaut; return; }
+	if [ -f /tmp/a1470-led.service ]; then
+		n=0
+		for i in wl5 wl2; do
+			[ -d /sys/class/net/$i ] && [ "$(cat /sys/class/net/$i/operstate)" = up ] && n=$((n+1))
+		done
+		[ $n = 2 ] && [ "$(pgrep hostapd | wc -l)" -ge 2 ] && { echo bon; return; }
+		echo defaut; return
+	fi
+	logread 2>/dev/null | grep -q "a1470-wifi: le démarrage précédent" && { echo arrete; return; }
+	[ "$(cut -d. -f1 /proc/uptime)" -lt $DELAI_MAX ] && { echo demarre; return; }
+	echo defaut
+}
+
+[ -d $V ] && [ -d $A ] || exit 0
+dernier=
+while true; do
+	dmesg > /tmp/a1470-led.dmesg 2>/dev/null
+	e=$(etat)
+	if [ "$e" != "$dernier" ]; then
+		case $e in
+		bon)     pose $A eteint;   pose $V fixe ;;
+		demarre) pose $V eteint;   pose $A clignote ;;
+		arrete)  pose $A eteint;   pose $V clignote ;;
+		defaut)  pose $V eteint;   pose $A fixe ;;
+		esac
+		logger -t a1470-led "état : $e"
+		dernier=$e
+	fi
+	sleep 10
+done

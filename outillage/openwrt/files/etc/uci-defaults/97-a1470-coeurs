@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Répartition des cœurs faite par a1470-wifi (radios sur le cœur 1, Ethernet sur
+# le cœur 0, aucun RPS). L'orientation des paquets d'OpenWrt la défait à chaque
+# rechargement du réseau (rps_cpus=2 sur br-lan) : routage avec NAT à 456 Mb/s
+# au lieu de 933 (27/11/2026). On la coupe.
+uci -q set network.globals=globals
+uci -q set network.globals.packet_steering='0'
+uci commit network
+exit 0

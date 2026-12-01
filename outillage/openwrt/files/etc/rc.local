@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+
+# Somme TCP du GRO sautée pour les flux transités en liste de fragments
+# (correctif 820 de l'image « 26a », fermé par défaut) : +15 % sur le trajet
+# ponté et routé, décision de l'humain du 26/11/2026.
+echo Y > /sys/module/kernel/parameters/gro_flist_nocsum 2>/dev/null
+
+# Filet du SSH (plan de mise en service 1.1, 01/12/2026) : dropbear limité au
+# LAN (option Interface). Si rien n'écoute sur le port 22 deux minutes après le
+# démarrage, on retire l'option et on relance dropbear (rc.local n'est pas dans
+# le cgroup de dropbear, que procd tue en entier à l'arrêt du service).
+( sleep 120; netstat -ltn | grep -q ":22 " || { logger -t filet-ssh "port 22 muet : Interface retiree"
+  uci -q delete dropbear.main.Interface; uci commit dropbear; /etc/init.d/dropbear restart; } ) > /dev/null 2>&1 &
+
+# Plan de mise en service (D4, 01/12/2026) : netconsole, chargé par l'image
+# et sans destination, est déchargé au service.
+rmmod netconsole 2>/dev/null
+
+exit 0

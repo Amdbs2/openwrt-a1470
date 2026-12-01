@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Construit l'image podman de construction OpenWrt (outillage/openwrt/Containerfile).
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+image="${OWRT_IMAGE:-localhost/routeur-owrt:trixie}"
+exec podman build -t "$image" -f "$here/outillage/openwrt/Containerfile" "$here/outillage/openwrt"

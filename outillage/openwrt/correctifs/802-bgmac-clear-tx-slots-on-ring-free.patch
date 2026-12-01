@@ -1,0 +1,53 @@
+From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
+Subject: [PATCH] net: bgmac: clear the TX slots when the ring is freed
+
+bgmac_dma_tx_ring_free() frees the skbs still attached to the TX slots
+but leaves the pointers in place, and the slots outlive the interface
+going down. If frames were still pending when the interface was stopped
+(a stalled DMA engine is enough), the next bgmac_dma_tx_free() after the
+interface comes back finds the stale pointers and frees the skbs a second
+time.
+
+Seen on an Apple A1470 on 2026-11-24, eleven seconds after the interface
+came back from a stop with a stalled TX ring:
+
+  Internal error: Oops - undefined instruction
+   __slab_free from kmem_cache_free
+   kmem_cache_free from bgmac_poll
+  Kernel panic - not syncing: Fatal exception in interrupt
+
+Clear skb and dma_addr of every slot once handled.
+
+Signed-off-by: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/broadcom/bgmac.c
++++ b/drivers/net/ethernet/broadcom/bgmac.c
+@@ -563,15 +563,20 @@
+ 		slot = &ring->slots[i];
+ 		dev_kfree_skb(slot->skb);
+ 
+-		if (!slot->dma_addr)
+-			continue;
++		if (slot->dma_addr) {
++			if (slot->skb)
++				dma_unmap_single(dma_dev, slot->dma_addr,
++						 len, DMA_TO_DEVICE);
++			else
++				dma_unmap_page(dma_dev, slot->dma_addr,
++					       len, DMA_TO_DEVICE);
++		}
+ 
+-		if (slot->skb)
+-			dma_unmap_single(dma_dev, slot->dma_addr,
+-					 len, DMA_TO_DEVICE);
+-		else
+-			dma_unmap_page(dma_dev, slot->dma_addr,
+-				       len, DMA_TO_DEVICE);
++		/* The slots outlive the ring contents: do not leave a freed
++		 * skb for the next bgmac_dma_tx_free() to free again.
++		 */
++		slot->skb = NULL;
++		slot->dma_addr = 0;
+ 	}
+ }
+ 

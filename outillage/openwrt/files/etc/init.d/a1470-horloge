@@ -1,0 +1,24 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Borne A1470 : met l'horloge système à l'heure de la RTC DS1307 (i2c 0x68)
+# au démarrage, en LECTURE SEULE. NetBSD d'Apple y range l'année depuis 1970 ;
+# le pilote Linux l'ajoute à 2000 : on retire 30 ans. Heure en UTC.
+# Après le chargement des modules (S10boot), avant le réseau.
+# Ne jamais écrire la RTC depuis Linux (pas de hwclock -w ; noyau construit
+# sans CONFIG_RTC_SYSTOHC).
+
+START=11
+
+boot() {
+	local rtc=/sys/class/rtc/rtc0 d t a reste
+	[ "$(cat $rtc/name 2>/dev/null)" = "rtc-ds1307 0-0068" ] || return 0
+	d="$(cat $rtc/date 2>/dev/null)" && t="$(cat $rtc/time 2>/dev/null)" || return 0
+	a="${d%%-*}"; reste="${d#*-}"
+	# Années Apple 2000-2099 : Linux lit 2030-2129
+	case "$a" in 20[3-9][0-9]|21[0-2][0-9]) ;; *) logger -t a1470-horloge "RTC illisible : $d $t"; return 0 ;; esac
+	a=$((a - 30))
+	if [ "$(date -u -d "$a-$reste $t" +%s 2>/dev/null || echo 0)" -gt "$(date +%s)" ]; then
+		date -u -s "$a-$reste $t" >/dev/null && logger -t a1470-horloge "heure prise de la RTC : $a-$reste $t UTC"
+	fi
+	return 0
+}

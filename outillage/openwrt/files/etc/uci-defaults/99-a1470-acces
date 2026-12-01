@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Borne A1470 : SSH par clé uniquement, joignable depuis le LAN seulement
+# (plan de mise en service 1.1, 01/12/2026 ; décision D1 de l'état des menaces).
+# L'ancienne règle Allow-SSH-WAN de l'étape 1, si des réglages restaurés par
+# a1470-config la contiennent encore, est désactivée et non recréée.
+r="$(uci -q show firewall | sed -n "s/^firewall\.\(@rule\[[0-9]*\]\)\.name='Allow-SSH-WAN'$/\1/p")"
+[ -n "$r" ] && uci -q set firewall.$r.enabled='0'
+# Plan 1.3 : pas de transit IPsec entrant vers le LAN (règles d'origine de fw4) ;
+# dnsmasq hors du WAN.
+for n in Allow-IPSec-ESP Allow-ISAKMP; do
+	r="$(uci -q show firewall | sed -n "s/^firewall\.\(@rule\[[0-9]*\]\)\.name='$n'$/\1/p")"
+	[ -n "$r" ] && uci -q set firewall.$r.enabled='0'
+done
+uci -q get dhcp.@dnsmasq[0].notinterface | grep -qw wan || uci -q add_list dhcp.@dnsmasq[0].notinterface='wan'
+uci -q commit dhcp
+uci -q batch <<UCI
+set dropbear.@dropbear[0].PasswordAuth='off'
+set dropbear.@dropbear[0].RootPasswordAuth='off'
+set dropbear.@dropbear[0].Interface='lan'
+commit dropbear
+commit firewall
+UCI
+exit 0

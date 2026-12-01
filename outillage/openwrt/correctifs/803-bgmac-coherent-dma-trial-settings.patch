@@ -1,0 +1,210 @@
+From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
+Subject: [PATCH] net: bgmac: trial settings and an error dump for the coherent DMA mode
+
+On BCM53018 the coherent mode stops with a descriptor protocol error a few
+milliseconds after the interface comes up, both with the memory at its
+alias and at its native address. The mode only adds the bus attributes to a
+core that left reset without them.
+
+Dump the core control registers, both DMA engines and the descriptors they
+point at on the first error interrupt, and add three settings, all read
+when the interface is brought up and neutral by default:
+
+ - dma_acp_reset: re-enable the core with the attributes of the new mode
+   when the mode changes;
+ - dma_acp_noprefetch: no descriptor prefetch and one outstanding read in
+   coherent mode;
+ - dma_acp_attrs: value of the bus attributes.
+
+Signed-off-by: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/broadcom/bgmac.c
++++ b/drivers/net/ethernet/broadcom/bgmac.c
+@@ -30,6 +30,29 @@
+ module_param_named(dma_coherent, bgmac_dma_coherent, bool, 0644);
+ MODULE_PARM_DESC(dma_coherent, "Coherent DMA through the ACP where supported (takes effect when the interface is brought up)");
+ 
++/* Trial settings for the coherent mode, which stops with a descriptor
++ * protocol error when the bus attributes are only added to a running core.
++ * All of them are read when the interface is brought up and change nothing
++ * at their default value.
++ *
++ * dma_acp_reset: re-enable the core with the attributes of the new mode
++ * whenever the mode changes, instead of setting them on a running core.
++ * dma_acp_noprefetch: in coherent mode, one outstanding read and no
++ * descriptor prefetch.
++ * dma_acp_attrs: the bus attributes of the coherent mode.
++ */
++static bool bgmac_dma_acp_reset;
++module_param_named(dma_acp_reset, bgmac_dma_acp_reset, bool, 0644);
++MODULE_PARM_DESC(dma_acp_reset, "Re-enable the core when the DMA mode changes, with the bus attributes of the new mode");
++
++static bool bgmac_dma_acp_noprefetch;
++module_param_named(dma_acp_noprefetch, bgmac_dma_acp_noprefetch, bool, 0644);
++MODULE_PARM_DESC(dma_acp_noprefetch, "Coherent mode without descriptor prefetch and with a single outstanding read");
++
++static uint bgmac_dma_acp_attrs = BGMAC_ACP_DMA_ATTRS;
++module_param_named(dma_acp_attrs, bgmac_dma_acp_attrs, uint, 0644);
++MODULE_PARM_DESC(dma_acp_attrs, "Bus attributes of the coherent mode, in the core IOCTL register");
++
+ static bool bgmac_wait_value(struct bgmac *bgmac, u16 reg, u32 mask,
+ 			     u32 value, int timeout)
+ {
+@@ -114,6 +137,9 @@
+ 		ctl &= ~BGMAC_DMA_TX_PT_MASK;
+ 		ctl |= BGMAC_DMA_TX_PT_8 << BGMAC_DMA_TX_PT_SHIFT;
+ 	}
++	if (bgmac->dma_coherent && bgmac->dma_noprefetch)
++		ctl &= ~(BGMAC_DMA_TX_MR_MASK | BGMAC_DMA_TX_PC_MASK |
++			 BGMAC_DMA_TX_PT_MASK);
+ 	ctl |= BGMAC_DMA_TX_ENABLE;
+ 	ctl |= BGMAC_DMA_TX_PARITY_DISABLE;
+ 	bgmac_write(bgmac, ring->mmio_base + BGMAC_DMA_TX_CTL, ctl);
+@@ -335,6 +361,8 @@
+ 		ctl &= ~BGMAC_DMA_RX_PT_MASK;
+ 		ctl |= BGMAC_DMA_RX_PT_1 << BGMAC_DMA_RX_PT_SHIFT;
+ 	}
++	if (bgmac->dma_coherent && bgmac->dma_noprefetch)
++		ctl &= ~(BGMAC_DMA_RX_PC_MASK | BGMAC_DMA_RX_PT_MASK);
+ 	ctl |= BGMAC_DMA_RX_ENABLE;
+ 	ctl |= BGMAC_DMA_RX_PARITY_DISABLE;
+ 	ctl |= BGMAC_DMA_RX_OVERFLOW_CONT;
+@@ -948,7 +976,7 @@
+ 	ioctl = bgmac_idm_read(bgmac, BCMA_IOCTL);
+ 	ioctl &= ~BGMAC_ACP_DMA_MASK;
+ 	if (bgmac->dma_coherent)
+-		ioctl |= BGMAC_ACP_DMA_ATTRS;
++		ioctl |= bgmac->dma_attrs;
+ 	bgmac_idm_write(bgmac, BCMA_IOCTL, ioctl);
+ }
+ 
+@@ -1174,6 +1202,62 @@
+ 	bgmac_enable(bgmac);
+ }
+ 
++/* The descriptor a DMA status register points at, as the CPU sees it */
++static void bgmac_dma_err_desc(struct bgmac *bgmac, const char *name,
++			       struct bgmac_dma_ring *ring, int slots,
++			       u32 status)
++{
++	struct bgmac_dma_desc *desc;
++	u32 i;
++
++	i = ((status & BGMAC_DMA_TX_STATDPTR) - ring->index_base) &
++	    BGMAC_DMA_TX_STATDPTR;
++	i /= sizeof(*desc);
++	if (!ring->cpu_base || i >= slots) {
++		dev_err(bgmac->dev, "%s: status %08x, outside the ring\n",
++			name, status);
++		return;
++	}
++
++	desc = &ring->cpu_base[i];
++	dev_err(bgmac->dev,
++		"%s: status %08x, slot %u: %08x %08x %08x %08x\n",
++		name, status, i, le32_to_cpu(desc->ctl0),
++		le32_to_cpu(desc->ctl1), le32_to_cpu(desc->addr_low),
++		le32_to_cpu(desc->addr_high));
++}
++
++/* State of the core and of both DMA engines, at the first error interrupt
++ * after the interface came up.
++ */
++static void bgmac_dma_err_dump(struct bgmac *bgmac)
++{
++	struct bgmac_dma_ring *tx = &bgmac->tx_ring[0];
++	struct bgmac_dma_ring *rx = &bgmac->rx_ring[0];
++	u16 t = tx->mmio_base, r = rx->mmio_base;
++
++	if (!(bgmac->feature_flags & BGMAC_FEAT_IDM_MASK))
++		dev_err(bgmac->dev, "core IOCTL %08x IOST %08x\n",
++			bgmac_idm_read(bgmac, BCMA_IOCTL),
++			bgmac_idm_read(bgmac, BCMA_IOST));
++	dev_err(bgmac->dev, "TX ctl %08x index %08x ring %08x (base %pad)\n",
++		bgmac_read(bgmac, t + BGMAC_DMA_TX_CTL),
++		bgmac_read(bgmac, t + BGMAC_DMA_TX_INDEX),
++		bgmac_read(bgmac, t + BGMAC_DMA_TX_RINGLO), &tx->dma_base);
++	bgmac_dma_err_desc(bgmac, "TX current", tx, BGMAC_TX_RING_SLOTS,
++			   bgmac_read(bgmac, t + BGMAC_DMA_TX_STATUS));
++	bgmac_dma_err_desc(bgmac, "TX active", tx, BGMAC_TX_RING_SLOTS,
++			   bgmac_read(bgmac, t + BGMAC_DMA_TX_ERROR));
++	dev_err(bgmac->dev, "RX ctl %08x index %08x ring %08x (base %pad)\n",
++		bgmac_read(bgmac, r + BGMAC_DMA_RX_CTL),
++		bgmac_read(bgmac, r + BGMAC_DMA_RX_INDEX),
++		bgmac_read(bgmac, r + BGMAC_DMA_RX_RINGLO), &rx->dma_base);
++	bgmac_dma_err_desc(bgmac, "RX current", rx, BGMAC_RX_RING_SLOTS,
++			   bgmac_read(bgmac, r + BGMAC_DMA_RX_STATUS));
++	bgmac_dma_err_desc(bgmac, "RX active", rx, BGMAC_RX_RING_SLOTS,
++			   bgmac_read(bgmac, r + BGMAC_DMA_RX_ERROR));
++}
++
+ static irqreturn_t bgmac_interrupt(int irq, void *dev_id)
+ {
+ 	struct bgmac *bgmac = netdev_priv(dev_id);
+@@ -1187,6 +1271,10 @@
+ 	int_status &= ~(BGMAC_IS_TX0 | BGMAC_IS_RX);
+ 	if (int_status)
+ 		dev_err(bgmac->dev, "Unknown IRQs: 0x%08X\n", int_status);
++	if ((int_status & BGMAC_IS_ERRMASK) && !bgmac->dma_err_dumped) {
++		bgmac->dma_err_dumped = true;
++		bgmac_dma_err_dump(bgmac);
++	}
+ 
+ 	/* Disable new interrupts until handling existing ones */
+ 	bgmac_chip_intrs_off(bgmac);
+@@ -1231,11 +1319,29 @@
+ 	bool want = bgmac->dma_dev_acp && READ_ONCE(bgmac_dma_coherent);
+ 	int err;
+ 
+-	if (want == bgmac->dma_coherent && bgmac->tx_ring[0].cpu_base)
+-		return 0;
++	bgmac->dma_err_dumped = false;
++	bgmac->dma_noprefetch = READ_ONCE(bgmac_dma_acp_noprefetch);
++
++	if (want == bgmac->dma_coherent && bgmac->tx_ring[0].cpu_base) {
++		if (!want ||
++		    bgmac->dma_attrs == (READ_ONCE(bgmac_dma_acp_attrs) &
++					 BGMAC_ACP_DMA_MASK))
++			return 0;
++	}
+ 
+ 	bgmac_dma_free(bgmac);
+ 	bgmac->dma_coherent = want;
++	bgmac->dma_attrs = READ_ONCE(bgmac_dma_acp_attrs) & BGMAC_ACP_DMA_MASK;
++	if (bgmac->dma_dev_acp && READ_ONCE(bgmac_dma_acp_reset)) {
++		/* Same sequence as at probe, with the attributes of the new
++		 * mode present when the core leaves reset.
++		 */
++		bgmac_clk_enable(bgmac, want ? bgmac->dma_attrs : 0);
++		bgmac_chip_intrs_off(bgmac);
++		bgmac_chip_reset(bgmac);
++		netdev_info(bgmac->net_dev, "core re-enabled, IOCTL %08x\n",
++			    bgmac_idm_read(bgmac, BCMA_IOCTL));
++	}
+ 	bgmac->dma_dev = want ? bgmac->dma_dev_acp : bgmac->dma_dev_plain;
+ 	err = bgmac_dma_alloc(bgmac);
+ 	if (err && want) {
+@@ -1252,6 +1358,11 @@
+ 	netdev_info(bgmac->net_dev, "DMA through the ACP: %s\n",
+ 		    bgmac->dma_coherent ? "coherent, no cache maintenance" :
+ 					  "off");
++	if (bgmac->dma_dev_acp)
++		netdev_info(bgmac->net_dev, "core IOCTL %08x, prefetch %s\n",
++			    bgmac_idm_read(bgmac, BCMA_IOCTL),
++			    bgmac->dma_coherent && bgmac->dma_noprefetch ?
++			    "off" : "on");
+ 	return 0;
+ }
+ 
+--- a/drivers/net/ethernet/broadcom/bgmac.h
++++ b/drivers/net/ethernet/broadcom/bgmac.h
+@@ -476,6 +476,9 @@
+ 	struct device *dma_dev_acp;
+ 	struct device *dma_dev_plain;
+ 	bool dma_coherent;
++	bool dma_noprefetch;
++	bool dma_err_dumped;
++	u32 dma_attrs;
+ 	u32 feature_flags;
+ 
+ 	struct net_device *net_dev;

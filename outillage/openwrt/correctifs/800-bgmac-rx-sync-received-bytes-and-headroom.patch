@@ -1,0 +1,74 @@
+From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
+Subject: [PATCH] net: bgmac: sync only the received bytes of an RX buffer, leave headroom
+
+bgmac maps and unmaps the whole RX buffer (1564 bytes) for every frame,
+which invalidates the cache twice over the full buffer, even for a TCP
+ACK. On Northstar (Cortex-A9 with an outer PL310 cache) these operations
+are slow: measured on an Apple A1470 (BCM53018), map plus unmap of a
+2 KiB buffer costs 10.5 us for a 1500-byte frame and 7.2 us for a 64-byte
+one. Syncing the RX header, then only the bytes the hardware has
+written, and unmapping without a second full sync, brings this to 9.7 us
+and 4.0 us (measurement module outillage/banc-memoire of the a1470
+project; not yet tried in the driver itself).
+
+The oversized-frame case keeps the full unmap semantics by skipping the
+partial sync: the frame is dropped just after.
+
+Also leave 128 more bytes of headroom in RX buffers: a frame forwarded to
+a wireless interface needs about 160 bytes in front (802.11 header and
+driver header), and with the default 66 every forwarded frame was
+reallocated and copied (pskb_expand_head and skb_copy_bits: 9 % of the
+CPU samples of the wired-to-wireless path on the A1470).
+
+---
+--- a/drivers/net/ethernet/broadcom/bgmac.h
++++ b/drivers/net/ethernet/broadcom/bgmac.h
+@@ -326,7 +326,13 @@
+ 
+ #define BGMAC_RX_HEADER_LEN			28		/* Last 24 bytes are unused. Well... */
+ #define BGMAC_RX_FRAME_OFFSET			30		/* There are 2 unused bytes between header and real data */
+-#define BGMAC_RX_BUF_OFFSET			(NET_SKB_PAD + NET_IP_ALIGN - \
++/* Room for the headers a forwarding path adds in front of the frame (an
++ * 802.11 header and a wireless driver header need about 160 bytes): without
++ * it every forwarded frame is reallocated and copied.
++ */
++#define BGMAC_RX_EXTRA_HEADROOM			128
++#define BGMAC_RX_BUF_OFFSET			(NET_SKB_PAD + BGMAC_RX_EXTRA_HEADROOM + \
++						 NET_IP_ALIGN - \
+ 						 BGMAC_RX_FRAME_OFFSET)
+ #define BGMAC_RX_MAX_FRAME_SIZE			1536
+ #define BGMAC_RX_BUF_SIZE			(BGMAC_RX_FRAME_OFFSET + BGMAC_RX_MAX_FRAME_SIZE)
+--- a/drivers/net/ethernet/broadcom/bgmac.c
++++ b/drivers/net/ethernet/broadcom/bgmac.c
+@@ -437,14 +437,28 @@
+ 				break;
+ 			}
+ 
+-			/* Unmap buffer to make it accessible to the CPU */
+-			dma_unmap_single(dma_dev, dma_addr,
+-					 BGMAC_RX_BUF_SIZE, DMA_FROM_DEVICE);
++			/* Make the buffer accessible to the CPU. Cache
++			 * maintenance is slow on these SoCs: sync the header
++			 * first, then only the bytes the hardware has written,
++			 * instead of the whole buffer.
++			 */
++			dma_sync_single_for_cpu(dma_dev, dma_addr,
++						BGMAC_RX_FRAME_OFFSET,
++						DMA_FROM_DEVICE);
+ 
+ 			/* Get info from the header */
+ 			len = le16_to_cpu(rx->len);
+ 			flags = le16_to_cpu(rx->flags);
+ 
++			if (len <= BGMAC_RX_MAX_FRAME_SIZE)
++				dma_sync_single_range_for_cpu(dma_dev, dma_addr,
++						BGMAC_RX_FRAME_OFFSET, len,
++						DMA_FROM_DEVICE);
++			dma_unmap_single_attrs(dma_dev, dma_addr,
++					       BGMAC_RX_BUF_SIZE,
++					       DMA_FROM_DEVICE,
++					       DMA_ATTR_SKIP_CPU_SYNC);
++
+ 			/* Check for poison and drop or pass the packet */
+ 			if (len == 0xdead && flags == 0xbeef) {
+ 				netdev_err(bgmac->net_dev, "Found poisoned packet at slot %d, DMA issue!\n",

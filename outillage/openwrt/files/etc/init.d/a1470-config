@@ -1,0 +1,9 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Borne A1470 : remet les réglages enregistrés avant le reste du démarrage
+# (voir /usr/sbin/a1470-config). Sans partition « config », ne fait rien.
+START=09
+
+boot() {
+	/usr/sbin/a1470-config restaure
+}

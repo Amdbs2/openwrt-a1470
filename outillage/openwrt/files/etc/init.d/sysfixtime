@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Borne A1470 : remplace le sysfixtime d'OpenWrt. La RTC DS1307 est réglée
+# par NetBSD d'Apple, qui y range l'année comptée depuis 1970 (Linux lit
+# 2056 pour 2026) : Linux ne doit JAMAIS y écrire, sinon l'heure d'Apple
+# devient fausse. Lecture de la RTC : /etc/init.d/a1470-horloge.
+# Ici, seulement le plancher d'OpenWrt : pas d'heure antérieure au fichier
+# le plus récent de /etc. Pas de hwclock, ni au démarrage ni à l'arrêt.
+
+START=00
+STOP=90
+
+boot() {
+	local maxtime="$(find_max_time)"
+	local curtime="$(date +%s)"
+	[ -n "$maxtime" ] && [ "$curtime" -lt "$maxtime" ] && date -s @"$maxtime" >/dev/null
+	return 0
+}
+
+start() {
+	return 0
+}
+
+stop() {
+	return 0
+}
+
+find_max_time() {
+	local file newest
+
+	for file in $( find /etc -type f ) ; do
+		[ -z "$newest" -o "$newest" -ot "$file" ] && newest=$file
+	done
+	[ "$newest" ] && date -r "$newest" +%s
+}

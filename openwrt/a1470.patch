@@ -1,0 +1,1781 @@
+diff --git a/package/kernel/linux/modules/hwmon.mk b/package/kernel/linux/modules/hwmon.mk
+index f22255c5ea..0663149989 100644
+--- a/package/kernel/linux/modules/hwmon.mk
++++ b/package/kernel/linux/modules/hwmon.mk
+@@ -141,6 +141,22 @@ endef
+ $(eval $(call KernelPackage,hwmon-dme1737))
+ 
+ 
++define KernelPackage/hwmon-emc1403
++  TITLE:=SMSC/Microchip EMC1403/EMC14xx thermal sensor support
++  KCONFIG:=CONFIG_SENSORS_EMC1403
++  FILES:=$(LINUX_DIR)/drivers/hwmon/emc1403.ko
++  AUTOLOAD:=$(call AutoProbe,emc1403)
++  $(call AddDepends/hwmon,+kmod-i2c-core +kmod-regmap-i2c)
++endef
++
++define KernelPackage/hwmon-emc1403/description
++ Kernel module for the SMSC/Microchip EMC1402, EMC1403, EMC1404,
++ EMC1412, EMC1413, EMC1414, EMC1422, EMC1423 and EMC1424 thermal sensors
++endef
++
++$(eval $(call KernelPackage,hwmon-emc1403))
++
++
+ define KernelPackage/hwmon-drivetemp
+   TITLE:=Hard disk drives with temperature sensor
+   KCONFIG:=CONFIG_SENSORS_DRIVETEMP
+diff --git a/package/kernel/mac80211/broadcom.mk b/package/kernel/mac80211/broadcom.mk
+index b48256c20b..868ad5761b 100644
+--- a/package/kernel/mac80211/broadcom.mk
++++ b/package/kernel/mac80211/broadcom.mk
+@@ -363,7 +363,7 @@ define KernelPackage/brcmsmac
+   $(call KernelPackage/mac80211/Default)
+   TITLE:=Broadcom IEEE802.11n PCIe SoftMAC WLAN driver
+   URL:=https://wireless.wiki.kernel.org/en/users/drivers/brcm80211
+-  DEPENDS+=@!TARGET_bcm47xx_legacy +kmod-mac80211 +!TARGET_bcm47xx:kmod-bcma +kmod-lib-cordic +kmod-lib-crc8 +kmod-brcmutil +!BRCMSMAC_USE_FW_FROM_WL:brcmsmac-firmware
++  DEPENDS+=@!TARGET_bcm47xx_legacy +kmod-mac80211 +!(TARGET_bcm47xx||TARGET_bcm53xx):kmod-bcma +kmod-lib-cordic +kmod-lib-crc8 +kmod-brcmutil +!BRCMSMAC_USE_FW_FROM_WL:brcmsmac-firmware
+   FILES:=$(PKG_BUILD_DIR)/drivers/net/wireless/broadcom/brcm80211/brcmsmac/brcmsmac.ko
+   AUTOLOAD:=$(call AutoProbe,brcmsmac)
+   MENU:=1
+diff --git a/target/linux/bcm53xx/base-files/etc/board.d/02_network b/target/linux/bcm53xx/base-files/etc/board.d/02_network
+index df1e56104d..3fb00e9edd 100644
+--- a/target/linux/bcm53xx/base-files/etc/board.d/02_network
++++ b/target/linux/bcm53xx/base-files/etc/board.d/02_network
+@@ -10,6 +10,10 @@ bcm53xx_setup_interfaces()
+ 	local board="$1"
+ 
+ 	case "$board" in
++	apple,a1470)
++		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
++		ucidef_set_interface "lan" ipaddr "192.168.2.1"
++		;;
+ 	asus,rt-ac87u)
+ 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
+ 		;;
+diff --git a/target/linux/bcm53xx/base-files/lib/upgrade/platform.sh b/target/linux/bcm53xx/base-files/lib/upgrade/platform.sh
+index ec51682c29..93bfc70823 100644
+--- a/target/linux/bcm53xx/base-files/lib/upgrade/platform.sh
++++ b/target/linux/bcm53xx/base-files/lib/upgrade/platform.sh
+@@ -202,11 +202,59 @@ platform_other_check_image() {
+ 	return $error
+ }
+ 
++# Apple AirPort Time Capsule A1470 (secondary flash bank, see
++# target/linux/bcm53xx/image/apple-a1470/a1470-bank.py for the layout)
++A1470_KERNEL_PART=4194304	# 0x400000
++A1470_FOOTER_BLOCK=14614528	# 0xdf0000
++A1470_ERASE=65536
++
++platform_a1470_check_image() {
++	local body size
++
++	[ "$(get_magic_long_at "$1" 4)" = "41313437" ] || {
++		echo "Not an A1470 bank image (no A147 head)"
++		return 1
++	}
++	body=$(get_le_long_at "$1" 20)
++	if [ "$body" -le "$A1470_KERNEL_PART" ] || [ "$body" -gt "$A1470_FOOTER_BLOCK" ] || \
++	   [ $((body % A1470_ERASE)) -ne 0 ]; then
++		echo "Invalid A1470 image body length $body"
++		return 1
++	fi
++	size=$(wc -c < "$1")
++	[ "$size" -ge $((body + A1470_ERASE)) ] || {
++		echo "Truncated A1470 image"
++		return 1
++	}
++	return 0
++}
++
++platform_a1470_do_upgrade() {
++	local body=$(get_le_long_at "$1" 20)
++	local kblocks=$((A1470_KERNEL_PART / A1470_ERASE))
++	local rblocks=$(((body - A1470_KERNEL_PART) / A1470_ERASE))
++
++	sync
++	# Invalidate the bank footer first, write it back last: an interrupted
++	# upgrade leaves a bank that Apple's CFE treats as invalid.
++	mtd erase bank-footer
++	dd if="$1" bs=$A1470_ERASE count=$kblocks 2>/dev/null | \
++		mtd write - kernel
++	dd if="$1" bs=$A1470_ERASE skip=$kblocks count=$rblocks 2>/dev/null | \
++		mtd ${UPGRADE_BACKUP:+-j "$UPGRADE_BACKUP"} write - rootfs
++	dd if="$1" bs=$A1470_ERASE skip=$((body / A1470_ERASE)) count=1 2>/dev/null | \
++		mtd write - bank-footer
++}
++
+ platform_check_image() {
+ 	local board
+ 
+ 	board="$(board_name)"
+ 	case "$board" in
++	apple,a1470)
++		platform_a1470_check_image "$1"
++		return $?
++		;;
+ 	meraki,mr26 | \
+ 	meraki,mr32 | \
+ 	meraki,mx64 | \
+@@ -408,6 +456,9 @@ platform_other_do_upgrade() {
+ 
+ platform_do_upgrade() {
+ 	case "$(board_name)" in
++	apple,a1470)
++		platform_a1470_do_upgrade "$1"
++		;;
+ 	meraki,mr26 | \
+ 	meraki,mr32)
+ 		REQUIRE_IMAGE_METADATA=1
+diff --git a/target/linux/bcm53xx/config-6.18 b/target/linux/bcm53xx/config-6.18
+index 9ec0905e42..361b7f888c 100644
+--- a/target/linux/bcm53xx/config-6.18
++++ b/target/linux/bcm53xx/config-6.18
+@@ -137,6 +137,7 @@ CONFIG_FIXED_PHY=y
+ CONFIG_FIX_EARLYCON_MEM=y
+ CONFIG_FS_IOMAP=y
+ CONFIG_FUNCTION_ALIGNMENT=0
++# CONFIG_FUNCTION_GRAPH_RETADDR is not set
+ CONFIG_FWNODE_MDIO=y
+ CONFIG_FW_LOADER_PAGED_BUF=y
+ CONFIG_FW_LOADER_SYSFS=y
+@@ -198,6 +199,7 @@ CONFIG_IRQ_DOMAIN=y
+ CONFIG_IRQ_DOMAIN_HIERARCHY=y
+ CONFIG_IRQ_FORCED_THREADING=y
+ CONFIG_IRQ_WORK=y
++CONFIG_KERNEL_MODE_NEON=y
+ CONFIG_KMAP_LOCAL=y
+ CONFIG_KMAP_LOCAL_NON_LINEAR_PTE_ARRAY=y
+ # CONFIG_LEDS_BCM63138 is not set
+@@ -236,6 +238,7 @@ CONFIG_MTD_UBI_WL_THRESHOLD=4096
+ CONFIG_MUTEX_SPIN_ON_OWNER=y
+ CONFIG_NEED_DMA_MAP_STATE=y
+ CONFIG_NEED_SRCU_NMI_SAFE=y
++CONFIG_NEON=y
+ CONFIG_NET_DEVLINK=y
+ CONFIG_NET_DSA=y
+ CONFIG_NET_DSA_TAG_BRCM=y
+@@ -253,6 +256,7 @@ CONFIG_NR_CPUS=2
+ CONFIG_NVMEM=y
+ CONFIG_NVMEM_BRCM_NVRAM=y
+ CONFIG_NVMEM_LAYOUTS=y
++CONFIG_NVMEM_LAYOUT_U_BOOT_ENV=y
+ CONFIG_NVMEM_SYSFS=y
+ CONFIG_OF=y
+ CONFIG_OF_ADDRESS=y
+@@ -308,6 +312,7 @@ CONFIG_REGULATOR=y
+ CONFIG_REGULATOR_FIXED_VOLTAGE=y
+ CONFIG_RFS_ACCEL=y
+ CONFIG_RPS=y
++# CONFIG_RTC_SYSTOHC is not set
+ CONFIG_RWSEM_SPIN_ON_OWNER=y
+ CONFIG_SERIAL_8250_FSL=y
+ CONFIG_SERIAL_MCTRL_GPIO=y
+@@ -342,7 +347,8 @@ CONFIG_UNCOMPRESS_INCLUDE="debug/uncompress.h"
+ CONFIG_UNWINDER_ARM=y
+ CONFIG_USB_SUPPORT=y
+ CONFIG_USE_OF=y
+-# CONFIG_VFP is not set
++CONFIG_VFP=y
++CONFIG_VFPv3=y
+ CONFIG_WATCHDOG_CORE=y
+ CONFIG_XPS=y
+ CONFIG_XXHASH=y
+diff --git a/target/linux/bcm53xx/files/arch/arm/boot/dts/broadcom/bcm53018-apple-a1470.dts b/target/linux/bcm53xx/files/arch/arm/boot/dts/broadcom/bcm53018-apple-a1470.dts
+new file mode 100644
+index 0000000000..f85f5be83b
+--- /dev/null
++++ b/target/linux/bcm53xx/files/arch/arm/boot/dts/broadcom/bcm53018-apple-a1470.dts
+@@ -0,0 +1,376 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * Apple AirPort Time Capsule 5th generation (A1470)
++ *
++ * BCM53018 (single Cortex-A9), 256 MiB DDR, 32 MiB SPI NOR (MX25L25635),
++ * 2x BCM4360 (PCIe), ASM1061 SATA (PCIe), 1 WAN + 3 LAN switch ports.
++ *
++ * The board is booted by Apple's CFE, which copies the selected 14 MiB flash
++ * bank to RAM and jumps to it. OpenWrt lives in the secondary bank only; the
++ * boot loader, its NVRAM, the primary (Apple) bank and the Apple data
++ * partitions are kept read-only.
++ */
++
++/dts-v1/;
++
++#include "bcm47081.dtsi"
++#include <dt-bindings/leds/common.h>
++
++/ {
++	compatible = "apple,a1470", "brcm,bcm53018", "brcm,bcm4708";
++	model = "Apple AirPort Time Capsule A1470";
++
++	chosen {
++		bootargs = "console=ttyS0,115200n8 earlycon bgmac.dma_coherent=1 bgmac.dma_acp_reset=1 bgmac.dma_acp_attrs=0x3fff0780";
++	};
++
++	/*
++	 * The 256 MiB of RAM live at 0x80000000; the first 128 MiB are also
++	 * seen at 0. Run at the native address, as the original firmware
++	 * does: the bus masters (GMAC, PCIe) are coherent with the CPU caches
++	 * through the ACP only for addresses the CPU itself uses (measured
++	 * with the RX and TX DMA probes of the Wi-Fi driver, 2026-11-25).
++	 * The selector must then load the kernel at 0x81000000.
++	 */
++	memory@80000000 {
++		device_type = "memory";
++		reg = <0x80000000 0x10000000>;
++	};
++
++	/*
++	 * bcm47081.dtsi declares a single core, but the MPCore SCU of this
++	 * BCM53018 reports two (configuration register 0x00000511, cpu1
++	 * powered). Try the second core with the Northstar method: startup
++	 * address in the SKU ROM LUT, then a wakeup IPI. If cpu1 does not
++	 * answer, the kernel goes on with cpu0 only.
++	 */
++	cpus {
++		enable-method = "brcm,bcm-nsp-smp";
++
++		cpu@1 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a9";
++			next-level-cache = <&L2>;
++			secondary-boot-reg = <0xffff0400>;
++			reg = <0x1>;
++		};
++	};
++
++	/*
++	 * Kernel log kept across warm reboots for driver debugging. The last
++	 * MiB of the second RAM window is not touched by Apple's CFE; whether
++	 * its content survives the CFE's DDR re-initialisation is still to be
++	 * measured on the board.
++	 */
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		ramoops@8ff00000 {
++			compatible = "ramoops";
++			reg = <0x8ff00000 0x100000>;
++			record-size = <0x20000>;
++			console-size = <0x40000>;
++			ecc-size = <16>;
++		};
++	};
++
++	aliases {
++		led-boot = &led_status_amber;
++		led-failsafe = &led_status_amber;
++		led-running = &led_status_green;
++		led-upgrade = &led_status_amber;
++	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		/* Polarity and colour mapping not yet confirmed on hardware */
++		led_status_amber: led-status-amber {
++			function = LED_FUNCTION_STATUS;
++			color = <LED_COLOR_ID_AMBER>;
++			gpios = <&chipcommon 10 GPIO_ACTIVE_LOW>;
++			panic-indicator;
++		};
++
++		led_status_green: led-status-green {
++			function = LED_FUNCTION_STATUS;
++			color = <LED_COLOR_ID_GREEN>;
++			gpios = <&chipcommon 11 GPIO_ACTIVE_LOW>;
++		};
++	};
++
++	keys {
++		compatible = "gpio-keys";
++
++		/* GPIO 22 needs the bcma 32-GPIO fix for BCM53018 */
++		button-restart {
++			label = "Reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&chipcommon 22 GPIO_ACTIVE_LOW>;
++			debounce-interval = <60>;
++		};
++	};
++
++	fan: fan {
++		compatible = "pwm-fan";
++		/* 25 kHz; period and tachometer input not yet confirmed */
++		pwms = <&pwm 0 40000 0>;
++		cooling-levels = <0 102 170 255>;
++		#cooling-cells = <2>;
++	};
++
++	/*
++	 * Power switch of the rear USB port: SoC GPIO 2, active high. Apple's
++	 * kernel sets it at boot; read on the board, the USB stick is only
++	 * enumerated once the pin is high.
++	 */
++	usb_power: regulator-usb {
++		compatible = "regulator-fixed";
++		regulator-name = "usb-vcc";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		gpios = <&chipcommon 2 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++};
++
++&pinctrl {
++	/* PWM0 only (GPIO 8): pwm1-3 would steal the LED GPIOs 9-11 */
++	pinmux_pwm0: pwm0-pins {
++		groups = "pwm0_grp";
++		function = "pwm";
++	};
++};
++
++/*
++ * The SoC temperature monitor (PVTMON) is not started by Apple's CFE: it
++ * reads 0, i.e. 418 degC with the bcm-ns.dtsi coefficients, and the
++ * critical trip asks for a protection shutdown at every boot. Apple uses
++ * the EMC1413 on i2c0 instead, and so does a1470-ventilateur.
++ */
++&thermal {
++	status = "disabled";
++};
++
++&pwm {
++	status = "okay";
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinmux_pwm0>;
++};
++
++&usb2 {
++	vbus-supply = <&usb_power>;
++};
++
++&i2c0 {
++	status = "okay";
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinmux_i2c>;
++
++	eeprom@50 {
++		compatible = "atmel,24c16";
++		reg = <0x50>;
++		read-only;
++	};
++
++	temperature-sensor@7c {
++		compatible = "microchip,emc1413";
++		reg = <0x7c>;
++	};
++
++	rtc@68 {
++		compatible = "dallas,ds1307";
++		reg = <0x68>;
++	};
++};
++
++&gmac1 {
++	status = "disabled";
++};
++
++&gmac2 {
++	status = "disabled";
++};
++
++&gmac3 {
++	status = "disabled";
++};
++
++&srab {
++	compatible = "brcm,bcm53018-srab", "brcm,bcm5301x-srab";
++	status = "okay";
++
++	ports {
++		/* Physical order of the LAN jacks not yet confirmed */
++		port@0 {
++			label = "lan1";
++		};
++
++		port@1 {
++			label = "lan2";
++		};
++
++		port@2 {
++			label = "lan3";
++		};
++
++		port@3 {
++			label = "wan";
++		};
++
++		port@4 {
++			status = "disabled";
++		};
++
++		port@5 {
++			label = "cpu";
++		};
++
++		port@7 {
++			status = "disabled";
++		};
++
++		port@8 {
++			status = "disabled";
++		};
++	};
++};
++
++/*
++ * BCM4360 radios (brcmsmac-a1470). Both chips answer with PCI ID 14e4:4360
++ * and a blank SROM, so the band and the calibration block of each radio
++ * are named here. Read on the board: pcie0 hosts the 5 GHz radio (Apple's
++ * bwl0, NVRAM block pci/1/0/, devid 0x43a2), pcie1 the 2.4 GHz radio (bwl1,
++ * pci/1/1/, devid 0x43a1) and pcie2 the ASM1061 SATA controller.
++ */
++&pcie_bridge0 {
++	wifi@0,0 {
++		reg = <0x0000 0 0 0 0>;
++		nvmem = <&apple_nvram>;
++		nvmem-names = "nvram";
++		apple,nvram-prefix = "pci/1/0/";
++		apple,band = "5g";
++	};
++};
++
++&pcie_bridge1 {
++	wifi@0,0 {
++		reg = <0x0000 0 0 0 0>;
++		nvmem = <&apple_nvram>;
++		nvmem-names = "nvram";
++		apple,nvram-prefix = "pci/1/1/";
++		apple,band = "2g";
++	};
++};
++
++&spi_nor {
++	status = "okay";
++
++	/*
++	 * MX25L25635 (32 MiB). The F revision uses 4-byte opcodes and never
++	 * enters the 4-byte address mode; the E revision (same JEDEC ID)
++	 * does. The Apple CFE must find the chip in 3-byte mode after a
++	 * reboot, so ask spi-nor to leave the 4-byte mode on shutdown.
++	 */
++	broken-flash-reset;
++
++	partitions {
++		compatible = "fixed-partitions";
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		/* Apple CFE and its NVRAM: never written */
++		partition@0 {
++			label = "cfe";
++			reg = <0x0000000 0x00a0000>;
++			read-only;
++		};
++
++		/* Apple static data (radio calibration, MAC): never written */
++		apple_nvram: partition@a0000 {
++			label = "apple-nvram";
++			reg = <0x00a0000 0x0060000>;
++			read-only;
++
++			/*
++			 * The first 32 KiB hold Apple's board NVRAM (MAC
++			 * addresses, radio calibration as pci/1/0/... and
++			 * pci/1/1/...): a CRC-32 followed by NUL-terminated
++			 * name=value strings, i.e. a single U-Boot environment.
++			 */
++			nvmem-layout {
++				compatible = "u-boot,env";
++				env-size = <0x8000>;
++			};
++		};
++
++		/* Primary bank, Apple firmware: never written */
++		partition@100000 {
++			label = "apple-bank";
++			reg = <0x0100000 0x0e00000>;
++			read-only;
++		};
++
++		/* Secondary bank: OpenWrt (head + zImage/DTB, rootfs, footer) */
++		partition@f00000 {
++			label = "kernel";
++			reg = <0x0f00000 0x0400000>;
++		};
++
++		partition@1300000 {
++			label = "rootfs";
++			reg = <0x1300000 0x09f0000>;
++		};
++
++		/* Bank footer (Adler-32, end offset) at bank end - 32 */
++		partition@1cf0000 {
++			label = "bank-footer";
++			reg = <0x1cf0000 0x0010000>;
++		};
++
++		/* Apple /mnt/Flash (FFS): never written */
++		partition@1d00000 {
++			label = "apple-flash";
++			reg = <0x1d00000 0x0300000>;
++			read-only;
++		};
++	};
++};
++
++/*
++ * At the native address of the RAM, the PCIe masters read and write through
++ * the CPU caches (ACP). The streaming DMA of Linux then breaks: descriptor
++ * rings in uncached memory are read by the card through stale cache lines
++ * (descriptor protocol errors and warm restarts of the Wi-Fi core, seen on
++ * the board on 2026-11-25). Declare them coherent, as the original firmware
++ * does: rings in ordinary memory, no cache maintenance.
++ */
++&pcie0 {
++	dma-coherent;
++};
++
++&pcie1 {
++	dma-coherent;
++};
++
++&pcie2 {
++	dma-coherent;
++};
++
++/*
++ * Trial (image "25d"): run the L2 cache controller and the Cortex-A9 cores
++ * with the settings the original firmware keeps from the bootloader: no data
++ * or instruction prefetch, no early write response, no full line of zeros
++ * (which also leaves the L1 prefetch and the L2 prefetch hint off in the
++ * auxiliary control register of each core). Whether these features disturb
++ * the coherency of the DMA through the ACP is a hypothesis under test.
++ * The shared attribute override is kept.
++ */
++&L2 {
++	prefetch-data = <0>;
++	prefetch-instr = <0>;
++	arm,early-bresp-disable;
++	arm,full-line-zero-disable;
++};
+diff --git a/target/linux/bcm53xx/image/Makefile b/target/linux/bcm53xx/image/Makefile
+index 8f193a3acd..863c0b4b5b 100644
+--- a/target/linux/bcm53xx/image/Makefile
++++ b/target/linux/bcm53xx/image/Makefile
+@@ -128,6 +128,25 @@ define Build/dwl8610ap-image
+ 	mv $@.new $@
+ endef
+ 
++# Apple AirPort Time Capsule A1470: boot head + kernel blob (see apple-a1470/)
++define Build/a1470-head
++	$(TARGET_CROSS)gcc -nostdlib -nostartfiles -Wl,-Ttext=0 -Wl,--build-id=none \
++		-o $@.head.elf $(CURDIR)/apple-a1470/head.S
++	$(TARGET_CROSS)objcopy -O binary $@.head.elf $@.head.bin
++	$(CURDIR)/apple-a1470/a1470-bank.py head \
++		--head $@.head.bin --blob $@ -o $@.new
++	mv $@.new $@
++	rm -f $@.head.elf $@.head.bin
++endef
++
++# Apple AirPort Time Capsule A1470: secondary bank image (sysupgrade|factory)
++define Build/a1470-bank
++	$(CURDIR)/apple-a1470/a1470-bank.py $(1) \
++		--kernel-part $(IMAGE_KERNEL) --rootfs $(IMAGE_ROOTFS) \
++		--marker $(KDIR)/fs_mark -o $@.new
++	mv $@.new $@
++endef
++
+ DTS_DIR := $(DTS_DIR)/broadcom
+ 
+ DEVICE_VARS += ASUS_PRODUCTID
+@@ -193,6 +212,22 @@ define Device/asus_rt-ac5300
+ endef
+ TARGET_DEVICES += asus_rt-ac5300
+ 
++define Device/apple_a1470
++  DEVICE_VENDOR := Apple
++  DEVICE_MODEL := AirPort Time Capsule
++  DEVICE_VARIANT := A1470
++  DEVICE_DTS := bcm53018-apple-a1470
++  DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-eeprom-at24 kmod-rtc-ds1307
++  KERNEL := kernel-bin | append-dtb | a1470-head
++  KERNEL_INITRAMFS := kernel-bin | append-dtb | a1470-head
++  KERNEL_INITRAMFS_SUFFIX := .bin
++  BLOCKSIZE := 64k
++  IMAGES := sysupgrade.bin factory.bin
++  IMAGE/sysupgrade.bin := a1470-bank sysupgrade | append-metadata
++  IMAGE/factory.bin := a1470-bank factory
++endef
++TARGET_DEVICES += apple_a1470
++
+ define Device/asus_rt-ac56u
+   $(call Device/asus)
+   DEVICE_MODEL := RT-AC56U
+diff --git a/target/linux/bcm53xx/image/apple-a1470/a1470-bank.py b/target/linux/bcm53xx/image/apple-a1470/a1470-bank.py
+new file mode 100755
+index 0000000000..73017a9ab6
+--- /dev/null
++++ b/target/linux/bcm53xx/image/apple-a1470/a1470-bank.py
+@@ -0,0 +1,115 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""
++Build images for the Apple AirPort Time Capsule A1470 secondary flash bank.
++
++Bank layout (14 MiB = 0xE00000), matching the DTS partitions:
++  0x000000  kernel part (4 MiB): head + kernel blob (zImage with appended DTB)
++  0x400000  rootfs: squashfs, then the jffs2 marker; rootfs_data follows
++  0xDF0000  footer erase block; the footer itself is at 0xDFFFE0:
++            Adler-32 of bank[0:end] and end (both big endian), then 0xff
++
++The footer covers the kernel part and the squashfs only, so writes to the
++overlay do not invalidate it.
++
++Sub-commands:
++  head       fill the head header and append the kernel blob -> kernel part
++             (with an initramfs kernel, this is the RAM test image for TFTP)
++  sysupgrade kernel part + rootfs + footer block (written by platform.sh)
++  factory    full 14 MiB bank, for the first write from the Apple shell
++"""
++
++import argparse
++import struct
++import sys
++import zlib
++
++BANK_SIZE = 0xE00000
++KERNEL_PART = 0x400000
++FOOTER_BLOCK = 0xDF0000
++FOOTER_OFF = BANK_SIZE - 32
++ERASE = 0x10000
++BLOB_ALIGN = 0x100
++LOAD_ADDR = 0x01000000
++MAGIC = b"A147"
++
++
++def die(msg):
++    sys.exit("a1470-bank: " + msg)
++
++
++def align(n, a):
++    return (n + a - 1) // a * a
++
++
++def build_kernel_part(head, blob, load_addr):
++    if head[4:8] != MAGIC:
++        die("head magic not found")
++    blob_off = align(len(head), BLOB_ALIGN)
++    # The kernel part of a flash image must fit in KERNEL_PART (checked by
++    # sysupgrade/factory); an initramfs image only has to fit in the bank
++    # size the CFE loads ("boot -tftp -raw -max=0xe00000").
++    if blob_off + len(blob) > BANK_SIZE:
++        die("image too large: 0x%x > 0x%x" % (blob_off + len(blob), BANK_SIZE))
++    out = bytearray(head) + b"\xff" * (blob_off - len(head))
++    struct.pack_into("<III", out, 8, blob_off, len(blob), load_addr)
++    return bytes(out) + blob
++
++
++def footer_block(bank_prefix):
++    end = len(bank_prefix)
++    csum = zlib.adler32(bank_prefix) & 0xFFFFFFFF
++    block = bytearray(b"\xff" * ERASE)
++    struct.pack_into(">II", block, ERASE - 32, csum, end)
++    return bytes(block)
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("cmd", choices=["head", "sysupgrade", "factory"])
++    ap.add_argument("--head", help="head binary")
++    ap.add_argument("--blob", help="zImage with appended DTB")
++    ap.add_argument("--kernel-part", help="kernel part (output of 'head')")
++    ap.add_argument("--rootfs", help="squashfs image")
++    ap.add_argument("--marker", help="jffs2 marker appended after the rootfs")
++    ap.add_argument("--load-addr", type=lambda x: int(x, 0), default=LOAD_ADDR)
++    ap.add_argument("-o", "--output", required=True)
++    a = ap.parse_args()
++
++    if a.cmd == "head":
++        out = build_kernel_part(open(a.head, "rb").read(),
++                                open(a.blob, "rb").read(), a.load_addr)
++        open(a.output, "wb").write(out)
++        return
++
++    kpart = open(a.kernel_part, "rb").read()
++    if len(kpart) > KERNEL_PART:
++        die("kernel part too large: 0x%x > 0x%x" % (len(kpart), KERNEL_PART))
++    kpart += b"\xff" * (KERNEL_PART - len(kpart))
++    rootfs = open(a.rootfs, "rb").read()
++    marker = open(a.marker, "rb").read() if a.marker else b""
++    body_len = align(KERNEL_PART + len(rootfs), ERASE)
++    if marker:
++        body_len += align(len(marker), ERASE)
++    if body_len > FOOTER_BLOCK:
++        die("image too large: 0x%x > 0x%x" % (body_len, FOOTER_BLOCK))
++    # Record the body length in the head header (read by platform.sh)
++    kpart = bytearray(kpart)
++    struct.pack_into("<I", kpart, 0x14, body_len)
++    covered = bytes(kpart) + rootfs
++    body = covered + b"\xff" * (align(len(covered), ERASE) - len(covered))
++    if marker:
++        body += marker + b"\xff" * (align(len(marker), ERASE) - len(marker))
++    assert len(body) == body_len
++    footer = footer_block(covered)
++
++    if a.cmd == "sysupgrade":
++        out = body + footer
++    else:
++        out = body + b"\xff" * (FOOTER_BLOCK - len(body)) + footer
++        assert len(out) == BANK_SIZE
++    open(a.output, "wb").write(out)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/target/linux/bcm53xx/image/apple-a1470/head.S b/target/linux/bcm53xx/image/apple-a1470/head.S
+new file mode 100644
+index 0000000000..51dbbbc9c9
+--- /dev/null
++++ b/target/linux/bcm53xx/image/apple-a1470/head.S
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Boot head for the Apple AirPort Time Capsule A1470 (BCM53018).
++ *
++ * Apple's CFE copies the whole 14 MiB flash bank to RAM (0x8C000000) and
++ * jumps to offset 0 with the MMU and D-cache off and interrupts masked.
++ * The same state is reached by "boot -tftp -raw -max=... -addr=0x8C000000"
++ * from the CFE prompt.
++ *
++ * This head copies the kernel blob (zImage with appended DTB) to low RAM,
++ * where the zImage decompressor expects to run, and jumps to it with
++ * r0 = 0, r1 = ~0 (no machine number, DT boot), r2 = 0 (appended DTB).
++ *
++ * It is position independent. Progress is reported on uart0 and on the
++ * front LED (amber = head reached, green = jumping to the kernel).
++ *
++ * Header (little endian words), filled in by a1470-bank.py:
++ *   0x00  branch to entry
++ *   0x04  magic "A147"
++ *   0x08  blob offset from the start of the head
++ *   0x0c  blob size in bytes
++ *   0x10  load address of the blob
++ *   0x14  length of kernel part + rootfs part in the bank (for sysupgrade)
++ */
++
++#define CC_BASE		0x18000000	/* ChipCommon */
++#define CC_GPIOOUT	0x64
++#define CC_GPIOOUTEN	0x68
++#define LED_AMBER	(1 << 10)	/* active low, not yet confirmed */
++#define LED_GREEN	(1 << 11)	/* active low, not yet confirmed */
++
++#define UART0_BASE	0x18000300	/* 8250, reg-shift 0 */
++#define UART_LSR	5
++#define UART_LSR_THRE	0x20
++
++	.syntax unified
++	.arm
++	.text
++	.global	_start
++
++_start:
++	b	entry
++	.ascii	"A147"
++blob_off:
++	.word	0
++blob_size:
++	.word	0
++load_addr:
++	.word	0x01000000
++body_len:
++	.word	0
++
++entry:
++	cpsid	aif
++
++	/* MMU, D-cache and branch prediction off (already off per CFE) */
++	mrc	p15, 0, r0, c1, c0, 0
++	bic	r0, r0, #(1 << 0)		/* M */
++	bic	r0, r0, #(1 << 2)		/* C */
++	bic	r0, r0, #(1 << 11)		/* Z */
++	mcr	p15, 0, r0, c1, c0, 0
++	isb
++
++	/* LED: amber on, green off */
++	ldr	r0, =LED_GREEN
++	ldr	r1, =LED_AMBER
++	bl	set_leds
++
++	adr	r0, msg_head
++	bl	puts
++
++	adr	r4, _start
++	ldr	r5, blob_off
++	add	r5, r4, r5			/* source */
++	ldr	r6, blob_size			/* bytes */
++	ldr	r7, load_addr			/* destination */
++	mov	r8, r7
++
++	/* Copy, 32 bytes per iteration, size rounded up */
++	add	r6, r6, #31
++	bic	r6, r6, #31
++1:	ldmia	r5!, {r0-r3, r9-r12}
++	stmia	r8!, {r0-r3, r9-r12}
++	subs	r6, r6, #32
++	bgt	1b
++
++	adr	r0, msg_jump
++	bl	puts
++
++	/* LED: green on, amber off */
++	ldr	r0, =LED_AMBER
++	ldr	r1, =LED_GREEN
++	bl	set_leds
++
++	/* Invalidate I-cache and branch predictor before running copied code */
++	mov	r0, #0
++	mcr	p15, 0, r0, c7, c5, 0		/* ICIALLU */
++	mcr	p15, 0, r0, c7, c5, 6		/* BPIALL */
++	dsb
++	isb
++
++	mov	r0, #0
++	mvn	r1, #0
++	mov	r2, #0
++	bx	r7
++
++/*
++ * set_leds: r0 = mask to switch off (drive high), r1 = mask to switch on
++ * (drive low). Both pins are made outputs. Clobbers r2, r3, r12.
++ */
++set_leds:
++	ldr	r12, =CC_BASE
++	ldr	r2, [r12, #CC_GPIOOUT]
++	orr	r2, r2, r0
++	bic	r2, r2, r1
++	str	r2, [r12, #CC_GPIOOUT]
++	ldr	r3, [r12, #CC_GPIOOUTEN]
++	orr	r3, r3, r0
++	orr	r3, r3, r1
++	str	r3, [r12, #CC_GPIOOUTEN]
++	bx	lr
++
++/* puts: r0 = NUL-terminated string. Clobbers r0-r3. */
++puts:
++	ldr	r1, =UART0_BASE
++2:	ldrb	r2, [r0], #1
++	cmp	r2, #0
++	bxeq	lr
++3:	ldrb	r3, [r1, #UART_LSR]
++	tst	r3, #UART_LSR_THRE
++	beq	3b
++	strb	r2, [r1]
++	b	2b
++
++msg_head:
++	.asciz	"\r\nA1470 head: copying kernel\r\n"
++msg_jump:
++	.asciz	"A1470 head: jumping to kernel\r\n"
++
++	.align	2
++	.ltorg
++	.align	5
+diff --git a/target/linux/bcm53xx/patches-6.18/190-bcma-gpio-BCM53018-has-32-GPIOs.patch b/target/linux/bcm53xx/patches-6.18/190-bcma-gpio-BCM53018-has-32-GPIOs.patch
+new file mode 100644
+index 0000000000..d280ab6862
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/190-bcma-gpio-BCM53018-has-32-GPIOs.patch
+@@ -0,0 +1,21 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] bcma: gpio: BCM53018 has 32 GPIOs
++
++The BCM53018 (single core Northstar) exposes the same 32 ChipCommon GPIOs
++as the BCM4707 family. The Apple AirPort Time Capsule A1470 uses GPIO 22
++for its reset button, which is unreachable with the default of 16.
++
++---
++ drivers/bcma/driver_gpio.c | 1 +
++ 1 file changed, 1 insertion(+)
++
++--- a/drivers/bcma/driver_gpio.c
+++++ b/drivers/bcma/driver_gpio.c
++@@ -194,6 +194,7 @@ int bcma_gpio_init(struct bcma_drv_cc *c
++ 
++ 	switch (bus->chipinfo.id) {
++ 	case BCMA_CHIP_ID_BCM4707:
+++	case BCMA_CHIP_ID_BCM53018:
++ 	case BCMA_CHIP_ID_BCM5357:
++ 	case BCMA_CHIP_ID_BCM53572:
++ 	case BCMA_CHIP_ID_BCM53573:
+diff --git a/target/linux/bcm53xx/patches-6.18/704-v7.4-net-ethernet-bgmac-preserve-forced-2.5-Gbps-link-speed.patch b/target/linux/bcm53xx/patches-6.18/704-v7.4-net-ethernet-bgmac-preserve-forced-2.5-Gbps-link-speed.patch
+new file mode 100644
+index 0000000000..71125c04b5
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/704-v7.4-net-ethernet-bgmac-preserve-forced-2.5-Gbps-link-speed.patch
+@@ -0,0 +1,62 @@
++From d4f3d2c04624854d27aa948cd7bfc9d946faaac5 Mon Sep 17 00:00:00 2001
++From: Florian Fainelli <florian.fainelli@broadcom.com>
++Date: Thu, 29 Oct 2026 14:15:39 -0700
++Subject: [PATCH] net: ethernet: bgmac: preserve forced 2.5 Gbps link speed
++
++Northstar and Northstar Plus use a 2.5 Gbps internal link between the
++AMAC and the switch.  BGMAC_FEAT_FORCE_SPEED_2500 makes bgmac_miiconfig()
++configure that speed, but bgmac_adjust_link() subsequently replaces it
++with the synthetic fixed PHY's 1 Gbps speed.
++
++Use the forced speed when processing link changes so the MAC remains at
++2.5 Gbps.  Together with configuring the switch IMP port for its 2 Gbps
++mode, this eliminates the output queue discards that caused approximately
++1000 TCP retransmissions per second during an iperf3 transmit test.
++
++Restrict the platform forced-speed flag to Northstar Plus using the SoC
++compatible, since Hurricane2 shares the AMAC compatible. Other platform
++AMACs without a phy-handle must continue following the fixed PHY speed.
++The BCMA path already selects the flag only for the Northstar family.
++
++Fixes: f6a95a24957a ("net: ethernet: bgmac: Add platform device support")
++Signed-off-by: Florian Fainelli <florian.fainelli@broadcom.com>
++Reviewed-by: Simon Horman <horms@kernel.org>
++Link: https://patch.msgid.link/20261029211540.4123250-2-florian.fainelli@broadcom.com
++Signed-off-by: Paolo Abeni <pabeni@redhat.com>
++---
++ drivers/net/ethernet/broadcom/bgmac-platform.c | 3 ++-
++ drivers/net/ethernet/broadcom/bgmac.c          | 8 ++++++--
++ 2 files changed, 8 insertions(+), 3 deletions(-)
++
++--- a/drivers/net/ethernet/broadcom/bgmac-platform.c
+++++ b/drivers/net/ethernet/broadcom/bgmac-platform.c
++@@ -243,7 +243,8 @@ static int bgmac_probe(struct platform_d
++ 		bgmac->phy_connect = platform_phy_connect;
++ 	} else {
++ 		bgmac->phy_connect = bgmac_phy_connect_direct;
++-		bgmac->feature_flags |= BGMAC_FEAT_FORCE_SPEED_2500;
+++		if (of_machine_is_compatible("brcm,nsp"))
+++			bgmac->feature_flags |= BGMAC_FEAT_FORCE_SPEED_2500;
++ 	}
++ 
++ 	return bgmac_enet_probe(bgmac);
++--- a/drivers/net/ethernet/broadcom/bgmac.c
+++++ b/drivers/net/ethernet/broadcom/bgmac.c
++@@ -1415,11 +1415,15 @@ void bgmac_adjust_link(struct net_device
++ {
++ 	struct bgmac *bgmac = netdev_priv(net_dev);
++ 	struct phy_device *phy_dev = net_dev->phydev;
+++	int speed = phy_dev->speed;
++ 	bool update = false;
++ 
+++	if (bgmac->feature_flags & BGMAC_FEAT_FORCE_SPEED_2500)
+++		speed = SPEED_2500;
+++
++ 	if (phy_dev->link) {
++-		if (phy_dev->speed != bgmac->mac_speed) {
++-			bgmac->mac_speed = phy_dev->speed;
+++		if (speed != bgmac->mac_speed) {
+++			bgmac->mac_speed = speed;
++ 			update = true;
++ 		}
++ 
+diff --git a/target/linux/bcm53xx/patches-6.18/705-v7.4-net-dsa-b53-restore-the-NSP-IMP-port-2-Gbps-mode.patch b/target/linux/bcm53xx/patches-6.18/705-v7.4-net-dsa-b53-restore-the-NSP-IMP-port-2-Gbps-mode.patch
+new file mode 100644
+index 0000000000..56d80321f9
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/705-v7.4-net-dsa-b53-restore-the-NSP-IMP-port-2-Gbps-mode.patch
+@@ -0,0 +1,45 @@
++From 41af38324341df9d769641d6485abb67fd5209ed Mon Sep 17 00:00:00 2001
++From: Florian Fainelli <florian.fainelli@broadcom.com>
++Date: Thu, 29 Oct 2026 14:15:40 -0700
++Subject: [PATCH] net: dsa: b53: restore the NSP IMP port 2 Gbps mode
++
++The Northstar Plus IMP port uses the switch's proprietary 2 Gbps mode for
++its internal link to the AMAC.  Its fixed-link description reports 1 Gbps,
++so applying that speed clears PORT_OVERRIDE_SPEED_2000M and leaves the two
++ends of the internal link configured at different speeds.
++
++Force the 2 Gbps mode and flow control for BCM5301x and NSP CPU ports.  The
++mismatch caused switch output queue discards on both copper and SerDes
++ports, with one discard for every TCP retransmission.  With both ends
++restored to their high-speed modes, iperf3 reports no retransmissions.
++
++Fixes: b6a8a5477fe9 ("net: dsa: b53: fix resetting speed and pause on forced link")
++Signed-off-by: Florian Fainelli <florian.fainelli@broadcom.com>
++Reviewed-by: Simon Horman <horms@kernel.org>
++Link: https://patch.msgid.link/20261029211540.4123250-3-florian.fainelli@broadcom.com
++Signed-off-by: Paolo Abeni <pabeni@redhat.com>
++---
++ drivers/net/dsa/b53/b53_common.c | 12 +++++++++---
++ 1 file changed, 9 insertions(+), 3 deletions(-)
++
++--- a/drivers/net/dsa/b53/b53_common.c
+++++ b/drivers/net/dsa/b53/b53_common.c
++@@ -1698,9 +1698,15 @@ static void b53_phylink_mac_link_up(stru
++ 	}
++ 
++ 	if (mode == MLO_AN_FIXED) {
++-		/* Force flow control on BCM5301x's CPU port */
++-		if (is5301x(dev) && dsa_is_cpu_port(ds, port))
++-			tx_pause = rx_pause = true;
+++		/* Force flow control and 2Gbits/sec on BCM5301x and NSP CPU
+++		 * ports
+++		 */
+++		if ((is5301x(dev) || dev->chip_id == BCM58XX_DEVICE_ID) &&
+++		    dsa_is_cpu_port(ds, port)) {
+++			tx_pause = true;
+++			rx_pause = true;
+++			speed = 2000;
+++		}
++ 
++ 		b53_force_port_config(dev, port, speed, duplex,
++ 				      tx_pause, rx_pause);
+diff --git a/target/linux/bcm53xx/patches-6.18/730-bcma-host_pci-add-BCM4360-2.4-and-5-GHz-IDs.patch b/target/linux/bcm53xx/patches-6.18/730-bcma-host_pci-add-BCM4360-2.4-and-5-GHz-IDs.patch
+new file mode 100644
+index 0000000000..921ddf9ad6
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/730-bcma-host_pci-add-BCM4360-2.4-and-5-GHz-IDs.patch
+@@ -0,0 +1,20 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] bcma: host_pci: add BCM4360 2.4 GHz and 5 GHz device IDs
++
++The two BCM4360 radios of the Apple AirPort Time Capsule A1470 carry the
++band-specific device IDs 0x43a1 (2.4 GHz) and 0x43a2 (5 GHz) in their
++SROM/NVRAM. Let bcma bind them like the dual-band 0x43a0.
++
++Signed-off-by: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++---
++--- a/drivers/bcma/host_pci.c
+++++ b/drivers/bcma/host_pci.c
++@@ -295,6 +295,8 @@ static const struct pci_device_id bcma_p
++ 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_BROADCOM, 0x4365, PCI_VENDOR_ID_FOXCONN, 0xe092) },
++ 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_BROADCOM, 0x4365, PCI_VENDOR_ID_HP, 0x804a) },
++ 	{ PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, 0x43a0) },
+++	{ PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, 0x43a1) },	/* BCM4360 2.4 GHz */
+++	{ PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, 0x43a2) },	/* BCM4360 5 GHz */
++ 	{ PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, 0x43a9) },
++ 	{ PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, 0x43aa) },
++ 	{ PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, 0x43b1) },
+diff --git a/target/linux/bcm53xx/patches-6.18/810-bgmac-rx-sync-received-bytes-and-headroom.patch b/target/linux/bcm53xx/patches-6.18/810-bgmac-rx-sync-received-bytes-and-headroom.patch
+new file mode 100644
+index 0000000000..65b150723a
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/810-bgmac-rx-sync-received-bytes-and-headroom.patch
+@@ -0,0 +1,74 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] net: bgmac: sync only the received bytes of an RX buffer, leave headroom
++
++bgmac maps and unmaps the whole RX buffer (1564 bytes) for every frame,
++which invalidates the cache twice over the full buffer, even for a TCP
++ACK. On Northstar (Cortex-A9 with an outer PL310 cache) these operations
++are slow: measured on an Apple A1470 (BCM53018), map plus unmap of a
++2 KiB buffer costs 10.5 us for a 1500-byte frame and 7.2 us for a 64-byte
++one. Syncing the RX header, then only the bytes the hardware has
++written, and unmapping without a second full sync, brings this to 9.7 us
++and 4.0 us (measurement module outillage/banc-memoire of the a1470
++project; not yet tried in the driver itself).
++
++The oversized-frame case keeps the full unmap semantics by skipping the
++partial sync: the frame is dropped just after.
++
++Also leave 128 more bytes of headroom in RX buffers: a frame forwarded to
++a wireless interface needs about 160 bytes in front (802.11 header and
++driver header), and with the default 66 every forwarded frame was
++reallocated and copied (pskb_expand_head and skb_copy_bits: 9 % of the
++CPU samples of the wired-to-wireless path on the A1470).
++
++---
++--- a/drivers/net/ethernet/broadcom/bgmac.h
+++++ b/drivers/net/ethernet/broadcom/bgmac.h
++@@ -326,7 +326,13 @@
++ 
++ #define BGMAC_RX_HEADER_LEN			28		/* Last 24 bytes are unused. Well... */
++ #define BGMAC_RX_FRAME_OFFSET			30		/* There are 2 unused bytes between header and real data */
++-#define BGMAC_RX_BUF_OFFSET			(NET_SKB_PAD + NET_IP_ALIGN - \
+++/* Room for the headers a forwarding path adds in front of the frame (an
+++ * 802.11 header and a wireless driver header need about 160 bytes): without
+++ * it every forwarded frame is reallocated and copied.
+++ */
+++#define BGMAC_RX_EXTRA_HEADROOM			128
+++#define BGMAC_RX_BUF_OFFSET			(NET_SKB_PAD + BGMAC_RX_EXTRA_HEADROOM + \
+++						 NET_IP_ALIGN - \
++ 						 BGMAC_RX_FRAME_OFFSET)
++ #define BGMAC_RX_MAX_FRAME_SIZE			1536
++ #define BGMAC_RX_BUF_SIZE			(BGMAC_RX_FRAME_OFFSET + BGMAC_RX_MAX_FRAME_SIZE)
++--- a/drivers/net/ethernet/broadcom/bgmac.c
+++++ b/drivers/net/ethernet/broadcom/bgmac.c
++@@ -437,14 +437,28 @@
++ 				break;
++ 			}
++ 
++-			/* Unmap buffer to make it accessible to the CPU */
++-			dma_unmap_single(dma_dev, dma_addr,
++-					 BGMAC_RX_BUF_SIZE, DMA_FROM_DEVICE);
+++			/* Make the buffer accessible to the CPU. Cache
+++			 * maintenance is slow on these SoCs: sync the header
+++			 * first, then only the bytes the hardware has written,
+++			 * instead of the whole buffer.
+++			 */
+++			dma_sync_single_for_cpu(dma_dev, dma_addr,
+++						BGMAC_RX_FRAME_OFFSET,
+++						DMA_FROM_DEVICE);
++ 
++ 			/* Get info from the header */
++ 			len = le16_to_cpu(rx->len);
++ 			flags = le16_to_cpu(rx->flags);
++ 
+++			if (len <= BGMAC_RX_MAX_FRAME_SIZE)
+++				dma_sync_single_range_for_cpu(dma_dev, dma_addr,
+++						BGMAC_RX_FRAME_OFFSET, len,
+++						DMA_FROM_DEVICE);
+++			dma_unmap_single_attrs(dma_dev, dma_addr,
+++					       BGMAC_RX_BUF_SIZE,
+++					       DMA_FROM_DEVICE,
+++					       DMA_ATTR_SKIP_CPU_SYNC);
+++
++ 			/* Check for poison and drop or pass the packet */
++ 			if (len == 0xdead && flags == 0xbeef) {
++ 				netdev_err(bgmac->net_dev, "Found poisoned packet at slot %d, DMA issue!\n",
+diff --git a/target/linux/bcm53xx/patches-6.18/811-bgmac-coherent-dma-through-acp.patch b/target/linux/bcm53xx/patches-6.18/811-bgmac-coherent-dma-through-acp.patch
+new file mode 100644
+index 0000000000..9844791b2a
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/811-bgmac-coherent-dma-through-acp.patch
+@@ -0,0 +1,235 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] net: bgmac: optional coherent DMA through the ACP on BCM53018
++
++On Northstar the GMAC cores can reach memory through the accelerator
++coherency port of the Cortex-A9: the cache and user attributes of their
++bus accesses sit in the I/O control register of the core wrapper
++(BCMA_IOCTL, bits 10:7, 19:16, 25:20 and 31:26). With these set, the
++caches stay coherent with the DMA traffic and no cache maintenance is
++needed for DMA buffers. The vendor firmware of the Apple A1470 (BCM53018)
++sets them and does no cache maintenance at all for its Ethernet DMA;
++mainline does the same for the sister SoC (bgmac-platform.c keeps these
++bits, bcm-nsp.dtsi marks the cores dma-coherent).
++
++Through bcma the core reset rewrites the whole register, so the
++attributes are lost (read on the device: 0x00000045 on the core in use,
++0x3fff07c5 on the untouched ones) and every buffer goes through the cache
++maintenance of this SoC, which is slow: 15 to 38 % of the CPU time of a
++forwarded or received stream in the profiles of the a1470 project.
++
++Add a mode, off by default, selected by the bgmac.dma_coherent parameter
++when the interface is brought up:
++
++ - the bus attributes are set to the vendor firmware's values (cacheable
++   and bufferable both ways, user bits set), and set again after each
++   core reset;
++ - buffers and descriptor rings are mapped through a device marked
++   dma_coherent (the bcma core's own device, unused otherwise), so the DMA
++   API does no cache maintenance and the rings live in cached memory.
++
++The two halves must go together. With the attributes set and the
++maintenance kept, an invalidation after a transfer could throw away a
++cache line holding the only up-to-date copy of the received data; with
++the maintenance dropped and the attributes cleared, the CPU would read
++stale lines. Hence the switch at open time only, with the interface
++down, the DMA engines stopped and nothing mapped; the rings are
++reallocated in the memory of the new mode.
++
++With the parameter left at 0 nothing changes: same device, same register
++value, same code path.
++
++Tried on the A1470 on 2026-11-24 with the usual Northstar memory layout
++(128 MiB of low memory seen through its alias at 0, the rest at
++0x88000000): the core raises a descriptor protocol error as soon as it is
++started, so it does not see the descriptors the CPU has just written to
++cached memory. The vendor firmware runs with all its memory at
++0x80000000, the native address of the RAM, and uses those addresses for
++DMA. Presumably the coherency port only serves, or only makes sense for,
++addresses the CPU and the core share. The mode is therefore only offered
++when the kernel itself runs at 0x80000000 (PHYS_OFFSET), which no image
++does yet: with today's layout the parameter is inert.
++
++Signed-off-by: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++---
++--- a/drivers/net/ethernet/broadcom/bgmac.h
+++++ b/drivers/net/ethernet/broadcom/bgmac.h
++@@ -394,6 +394,17 @@
++ #define BGMAC_FEAT_CC7_IF_TYPE_RGMII	BIT(19)
++ #define BGMAC_FEAT_IDM_MASK		BIT(20)
++ 
+++/* Bus attributes of the core's DMA accesses, in BCMA_IOCTL: cache attribute
+++ * of its writes and of its reads, user attribute of both. With "cacheable
+++ * and bufferable" both ways and the user bits set, the accesses go through
+++ * the Cortex-A9 accelerator coherency port: the caches stay coherent with
+++ * the DMA traffic.
+++ */
+++#define BGMAC_ACP_DMA_MASK		((0xf << 7) | (0xf << 16) | \
+++					 (0x3f << 20) | (0xfU << 26))
+++#define BGMAC_ACP_DMA_ATTRS		((0x3 << 7) | (0x3 << 16) | \
+++					 (0x3f << 20) | (0xfU << 26))
+++
++ struct bgmac_slot_info {
++ 	union {
++ 		struct sk_buff *skb;
++@@ -458,6 +469,13 @@
++ 
++ 	struct device *dev;
++ 	struct device *dma_dev;
+++	/* Coherent DMA through the ACP: the device that maps without cache
+++	 * maintenance (NULL where unsupported), the ordinary one, and the
+++	 * mode in use. dma_dev is one of the two.
+++	 */
+++	struct device *dma_dev_acp;
+++	struct device *dma_dev_plain;
+++	bool dma_coherent;
++ 	u32 feature_flags;
++ 
++ 	struct net_device *net_dev;
++--- a/drivers/net/ethernet/broadcom/bgmac-bcma.c
+++++ b/drivers/net/ethernet/broadcom/bgmac-bcma.c
++@@ -136,6 +136,25 @@
++ 
++ 	bgmac->bcma.core = core;
++ 	bgmac->dma_dev = core->dma_dev;
+++#ifdef CONFIG_ARM
+++	/* Only where the vendor firmware has been seen to rely on it (Apple
+++	 * A1470). The core's own device is used for nothing else: it becomes
+++	 * the coherent DMA device, used when bgmac.dma_coherent is set.
+++	 *
+++	 * Tried on that device with the usual Northstar memory layout (low
+++	 * memory seen through its alias at 0): the core reports a descriptor
+++	 * protocol error at once, it does not see what the CPU has written.
+++	 * The vendor firmware runs with all its memory at 0x80000000, the
+++	 * native address of the RAM; coherency through the ACP presumably
+++	 * needs the CPU and the core to use those same addresses. Until
+++	 * that is settled, only offer the mode to a kernel running there.
+++	 */
+++	if (core->bus->chipinfo.id == BCMA_CHIP_ID_BCM53018 &&
+++	    PHYS_OFFSET >= 0x80000000 && core->dev.dma_mask) {
+++		core->dev.dma_coherent = true;
+++		bgmac->dma_dev_acp = &core->dev;
+++	}
+++#endif
++ 	bgmac->irq = core->irq;
++ 
++ 	bcma_set_drvdata(core, bgmac);
++--- a/drivers/net/ethernet/broadcom/bgmac.c
+++++ b/drivers/net/ethernet/broadcom/bgmac.c
++@@ -18,6 +18,18 @@
++ #include <net/dsa.h>
++ #include "bgmac.h"
++ 
+++/* On SoCs whose GMAC can reach memory through the Cortex-A9 accelerator
+++ * coherency port, the caches stay coherent with the DMA traffic: buffers and
+++ * rings can live in ordinary cached memory, without the per-buffer cache
+++ * maintenance, which is slow there. Both halves go together: with the bus
+++ * attributes set, an invalidation after a transfer could throw away the only
+++ * up-to-date copy of the data. Off by default. Read when the interface is
+++ * brought up, so it only changes with the interface down.
+++ */
+++static bool bgmac_dma_coherent;
+++module_param_named(dma_coherent, bgmac_dma_coherent, bool, 0644);
+++MODULE_PARM_DESC(dma_coherent, "Coherent DMA through the ACP where supported (takes effect when the interface is brought up)");
+++
++ static bool bgmac_wait_value(struct bgmac *bgmac, u16 reg, u32 mask,
++ 			     u32 value, int timeout)
++ {
++@@ -597,6 +609,7 @@
++ 	size = num_slots * sizeof(struct bgmac_dma_desc);
++ 	dma_free_coherent(dma_dev, size, ring->cpu_base,
++ 			  ring->dma_base);
+++	ring->cpu_base = NULL;
++ }
++ 
++ static void bgmac_dma_cleanup(struct bgmac *bgmac)
++@@ -917,6 +930,23 @@
++ }
++ 
++ /* http://bcm-v4.sipsolutions.net/mac-gbit/gmac/chipreset */
+++/* Bus attributes of the DMA accesses, to match the mode in use. The core
+++ * reset rewrites the whole register, so this runs after each of them.
+++ */
+++static void bgmac_acp_dma_attrs(struct bgmac *bgmac)
+++{
+++	u32 ioctl;
+++
+++	if (!bgmac->dma_dev_acp)
+++		return;
+++
+++	ioctl = bgmac_idm_read(bgmac, BCMA_IOCTL);
+++	ioctl &= ~BGMAC_ACP_DMA_MASK;
+++	if (bgmac->dma_coherent)
+++		ioctl |= BGMAC_ACP_DMA_ATTRS;
+++	bgmac_idm_write(bgmac, BCMA_IOCTL, ioctl);
+++}
+++
++ static void bgmac_chip_reset(struct bgmac *bgmac)
++ {
++ 	u32 cmdcfg_sr;
++@@ -1042,6 +1072,8 @@
++ 		bgmac->mii_bus->reset(bgmac->mii_bus);
++ 
++ 	netdev_reset_queue(bgmac->net_dev);
+++
+++	bgmac_acp_dma_attrs(bgmac);
++ }
++ 
++ static void bgmac_chip_intrs_on(struct bgmac *bgmac)
++@@ -1186,6 +1218,38 @@
++  * net_device_ops
++  **************************************************/
++ 
+++/* Interface down, core just reset: no buffer is mapped and the DMA engines
+++ * are stopped. The rings move to the memory of the new mode.
+++ */
+++static int bgmac_dma_set_mode(struct bgmac *bgmac)
+++{
+++	bool want = bgmac->dma_dev_acp && READ_ONCE(bgmac_dma_coherent);
+++	int err;
+++
+++	if (want == bgmac->dma_coherent && bgmac->tx_ring[0].cpu_base)
+++		return 0;
+++
+++	bgmac_dma_free(bgmac);
+++	bgmac->dma_coherent = want;
+++	bgmac->dma_dev = want ? bgmac->dma_dev_acp : bgmac->dma_dev_plain;
+++	err = bgmac_dma_alloc(bgmac);
+++	if (err && want) {
+++		bgmac->dma_coherent = false;
+++		bgmac->dma_dev = bgmac->dma_dev_plain;
+++		err = bgmac_dma_alloc(bgmac);
+++	}
+++	if (err) {
+++		netdev_err(bgmac->net_dev, "Unable to alloc memory for DMA\n");
+++		return err;
+++	}
+++
+++	bgmac_acp_dma_attrs(bgmac);
+++	netdev_info(bgmac->net_dev, "DMA through the ACP: %s\n",
+++		    bgmac->dma_coherent ? "coherent, no cache maintenance" :
+++					  "off");
+++	return 0;
+++}
+++
++ static int bgmac_open(struct net_device *net_dev)
++ {
++ 	struct bgmac *bgmac = netdev_priv(net_dev);
++@@ -1193,6 +1257,10 @@
++ 
++ 	bgmac_chip_reset(bgmac);
++ 
+++	err = bgmac_dma_set_mode(bgmac);
+++	if (err)
+++		return err;
+++
++ 	err = bgmac_dma_init(bgmac);
++ 	if (err)
++ 		return err;
++@@ -1536,6 +1604,7 @@
++ 
++ 	bgmac_chip_reset(bgmac);
++ 
+++	bgmac->dma_dev_plain = bgmac->dma_dev;
++ 	err = bgmac_dma_alloc(bgmac);
++ 	if (err) {
++ 		dev_err(bgmac->dev, "Unable to alloc memory for DMA\n");
+diff --git a/target/linux/bcm53xx/patches-6.18/812-bgmac-clear-tx-slots-on-ring-free.patch b/target/linux/bcm53xx/patches-6.18/812-bgmac-clear-tx-slots-on-ring-free.patch
+new file mode 100644
+index 0000000000..28e48f0cef
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/812-bgmac-clear-tx-slots-on-ring-free.patch
+@@ -0,0 +1,53 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] net: bgmac: clear the TX slots when the ring is freed
++
++bgmac_dma_tx_ring_free() frees the skbs still attached to the TX slots
++but leaves the pointers in place, and the slots outlive the interface
++going down. If frames were still pending when the interface was stopped
++(a stalled DMA engine is enough), the next bgmac_dma_tx_free() after the
++interface comes back finds the stale pointers and frees the skbs a second
++time.
++
++Seen on an Apple A1470 on 2026-11-24, eleven seconds after the interface
++came back from a stop with a stalled TX ring:
++
++  Internal error: Oops - undefined instruction
++   __slab_free from kmem_cache_free
++   kmem_cache_free from bgmac_poll
++  Kernel panic - not syncing: Fatal exception in interrupt
++
++Clear skb and dma_addr of every slot once handled.
++
++Signed-off-by: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++---
++--- a/drivers/net/ethernet/broadcom/bgmac.c
+++++ b/drivers/net/ethernet/broadcom/bgmac.c
++@@ -563,15 +563,20 @@
++ 		slot = &ring->slots[i];
++ 		dev_kfree_skb(slot->skb);
++ 
++-		if (!slot->dma_addr)
++-			continue;
+++		if (slot->dma_addr) {
+++			if (slot->skb)
+++				dma_unmap_single(dma_dev, slot->dma_addr,
+++						 len, DMA_TO_DEVICE);
+++			else
+++				dma_unmap_page(dma_dev, slot->dma_addr,
+++					       len, DMA_TO_DEVICE);
+++		}
++ 
++-		if (slot->skb)
++-			dma_unmap_single(dma_dev, slot->dma_addr,
++-					 len, DMA_TO_DEVICE);
++-		else
++-			dma_unmap_page(dma_dev, slot->dma_addr,
++-				       len, DMA_TO_DEVICE);
+++		/* The slots outlive the ring contents: do not leave a freed
+++		 * skb for the next bgmac_dma_tx_free() to free again.
+++		 */
+++		slot->skb = NULL;
+++		slot->dma_addr = 0;
++ 	}
++ }
++ 
+diff --git a/target/linux/bcm53xx/patches-6.18/813-bgmac-coherent-dma-trial-settings.patch b/target/linux/bcm53xx/patches-6.18/813-bgmac-coherent-dma-trial-settings.patch
+new file mode 100644
+index 0000000000..ea92c97c25
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/813-bgmac-coherent-dma-trial-settings.patch
+@@ -0,0 +1,210 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] net: bgmac: trial settings and an error dump for the coherent DMA mode
++
++On BCM53018 the coherent mode stops with a descriptor protocol error a few
++milliseconds after the interface comes up, both with the memory at its
++alias and at its native address. The mode only adds the bus attributes to a
++core that left reset without them.
++
++Dump the core control registers, both DMA engines and the descriptors they
++point at on the first error interrupt, and add three settings, all read
++when the interface is brought up and neutral by default:
++
++ - dma_acp_reset: re-enable the core with the attributes of the new mode
++   when the mode changes;
++ - dma_acp_noprefetch: no descriptor prefetch and one outstanding read in
++   coherent mode;
++ - dma_acp_attrs: value of the bus attributes.
++
++Signed-off-by: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++---
++--- a/drivers/net/ethernet/broadcom/bgmac.c
+++++ b/drivers/net/ethernet/broadcom/bgmac.c
++@@ -30,6 +30,29 @@
++ module_param_named(dma_coherent, bgmac_dma_coherent, bool, 0644);
++ MODULE_PARM_DESC(dma_coherent, "Coherent DMA through the ACP where supported (takes effect when the interface is brought up)");
++ 
+++/* Trial settings for the coherent mode, which stops with a descriptor
+++ * protocol error when the bus attributes are only added to a running core.
+++ * All of them are read when the interface is brought up and change nothing
+++ * at their default value.
+++ *
+++ * dma_acp_reset: re-enable the core with the attributes of the new mode
+++ * whenever the mode changes, instead of setting them on a running core.
+++ * dma_acp_noprefetch: in coherent mode, one outstanding read and no
+++ * descriptor prefetch.
+++ * dma_acp_attrs: the bus attributes of the coherent mode.
+++ */
+++static bool bgmac_dma_acp_reset;
+++module_param_named(dma_acp_reset, bgmac_dma_acp_reset, bool, 0644);
+++MODULE_PARM_DESC(dma_acp_reset, "Re-enable the core when the DMA mode changes, with the bus attributes of the new mode");
+++
+++static bool bgmac_dma_acp_noprefetch;
+++module_param_named(dma_acp_noprefetch, bgmac_dma_acp_noprefetch, bool, 0644);
+++MODULE_PARM_DESC(dma_acp_noprefetch, "Coherent mode without descriptor prefetch and with a single outstanding read");
+++
+++static uint bgmac_dma_acp_attrs = BGMAC_ACP_DMA_ATTRS;
+++module_param_named(dma_acp_attrs, bgmac_dma_acp_attrs, uint, 0644);
+++MODULE_PARM_DESC(dma_acp_attrs, "Bus attributes of the coherent mode, in the core IOCTL register");
+++
++ static bool bgmac_wait_value(struct bgmac *bgmac, u16 reg, u32 mask,
++ 			     u32 value, int timeout)
++ {
++@@ -114,6 +137,9 @@
++ 		ctl &= ~BGMAC_DMA_TX_PT_MASK;
++ 		ctl |= BGMAC_DMA_TX_PT_8 << BGMAC_DMA_TX_PT_SHIFT;
++ 	}
+++	if (bgmac->dma_coherent && bgmac->dma_noprefetch)
+++		ctl &= ~(BGMAC_DMA_TX_MR_MASK | BGMAC_DMA_TX_PC_MASK |
+++			 BGMAC_DMA_TX_PT_MASK);
++ 	ctl |= BGMAC_DMA_TX_ENABLE;
++ 	ctl |= BGMAC_DMA_TX_PARITY_DISABLE;
++ 	bgmac_write(bgmac, ring->mmio_base + BGMAC_DMA_TX_CTL, ctl);
++@@ -335,6 +361,8 @@
++ 		ctl &= ~BGMAC_DMA_RX_PT_MASK;
++ 		ctl |= BGMAC_DMA_RX_PT_1 << BGMAC_DMA_RX_PT_SHIFT;
++ 	}
+++	if (bgmac->dma_coherent && bgmac->dma_noprefetch)
+++		ctl &= ~(BGMAC_DMA_RX_PC_MASK | BGMAC_DMA_RX_PT_MASK);
++ 	ctl |= BGMAC_DMA_RX_ENABLE;
++ 	ctl |= BGMAC_DMA_RX_PARITY_DISABLE;
++ 	ctl |= BGMAC_DMA_RX_OVERFLOW_CONT;
++@@ -948,7 +976,7 @@
++ 	ioctl = bgmac_idm_read(bgmac, BCMA_IOCTL);
++ 	ioctl &= ~BGMAC_ACP_DMA_MASK;
++ 	if (bgmac->dma_coherent)
++-		ioctl |= BGMAC_ACP_DMA_ATTRS;
+++		ioctl |= bgmac->dma_attrs;
++ 	bgmac_idm_write(bgmac, BCMA_IOCTL, ioctl);
++ }
++ 
++@@ -1174,6 +1202,62 @@
++ 	bgmac_enable(bgmac);
++ }
++ 
+++/* The descriptor a DMA status register points at, as the CPU sees it */
+++static void bgmac_dma_err_desc(struct bgmac *bgmac, const char *name,
+++			       struct bgmac_dma_ring *ring, int slots,
+++			       u32 status)
+++{
+++	struct bgmac_dma_desc *desc;
+++	u32 i;
+++
+++	i = ((status & BGMAC_DMA_TX_STATDPTR) - ring->index_base) &
+++	    BGMAC_DMA_TX_STATDPTR;
+++	i /= sizeof(*desc);
+++	if (!ring->cpu_base || i >= slots) {
+++		dev_err(bgmac->dev, "%s: status %08x, outside the ring\n",
+++			name, status);
+++		return;
+++	}
+++
+++	desc = &ring->cpu_base[i];
+++	dev_err(bgmac->dev,
+++		"%s: status %08x, slot %u: %08x %08x %08x %08x\n",
+++		name, status, i, le32_to_cpu(desc->ctl0),
+++		le32_to_cpu(desc->ctl1), le32_to_cpu(desc->addr_low),
+++		le32_to_cpu(desc->addr_high));
+++}
+++
+++/* State of the core and of both DMA engines, at the first error interrupt
+++ * after the interface came up.
+++ */
+++static void bgmac_dma_err_dump(struct bgmac *bgmac)
+++{
+++	struct bgmac_dma_ring *tx = &bgmac->tx_ring[0];
+++	struct bgmac_dma_ring *rx = &bgmac->rx_ring[0];
+++	u16 t = tx->mmio_base, r = rx->mmio_base;
+++
+++	if (!(bgmac->feature_flags & BGMAC_FEAT_IDM_MASK))
+++		dev_err(bgmac->dev, "core IOCTL %08x IOST %08x\n",
+++			bgmac_idm_read(bgmac, BCMA_IOCTL),
+++			bgmac_idm_read(bgmac, BCMA_IOST));
+++	dev_err(bgmac->dev, "TX ctl %08x index %08x ring %08x (base %pad)\n",
+++		bgmac_read(bgmac, t + BGMAC_DMA_TX_CTL),
+++		bgmac_read(bgmac, t + BGMAC_DMA_TX_INDEX),
+++		bgmac_read(bgmac, t + BGMAC_DMA_TX_RINGLO), &tx->dma_base);
+++	bgmac_dma_err_desc(bgmac, "TX current", tx, BGMAC_TX_RING_SLOTS,
+++			   bgmac_read(bgmac, t + BGMAC_DMA_TX_STATUS));
+++	bgmac_dma_err_desc(bgmac, "TX active", tx, BGMAC_TX_RING_SLOTS,
+++			   bgmac_read(bgmac, t + BGMAC_DMA_TX_ERROR));
+++	dev_err(bgmac->dev, "RX ctl %08x index %08x ring %08x (base %pad)\n",
+++		bgmac_read(bgmac, r + BGMAC_DMA_RX_CTL),
+++		bgmac_read(bgmac, r + BGMAC_DMA_RX_INDEX),
+++		bgmac_read(bgmac, r + BGMAC_DMA_RX_RINGLO), &rx->dma_base);
+++	bgmac_dma_err_desc(bgmac, "RX current", rx, BGMAC_RX_RING_SLOTS,
+++			   bgmac_read(bgmac, r + BGMAC_DMA_RX_STATUS));
+++	bgmac_dma_err_desc(bgmac, "RX active", rx, BGMAC_RX_RING_SLOTS,
+++			   bgmac_read(bgmac, r + BGMAC_DMA_RX_ERROR));
+++}
+++
++ static irqreturn_t bgmac_interrupt(int irq, void *dev_id)
++ {
++ 	struct bgmac *bgmac = netdev_priv(dev_id);
++@@ -1187,6 +1271,10 @@
++ 	int_status &= ~(BGMAC_IS_TX0 | BGMAC_IS_RX);
++ 	if (int_status)
++ 		dev_err(bgmac->dev, "Unknown IRQs: 0x%08X\n", int_status);
+++	if ((int_status & BGMAC_IS_ERRMASK) && !bgmac->dma_err_dumped) {
+++		bgmac->dma_err_dumped = true;
+++		bgmac_dma_err_dump(bgmac);
+++	}
++ 
++ 	/* Disable new interrupts until handling existing ones */
++ 	bgmac_chip_intrs_off(bgmac);
++@@ -1231,11 +1319,29 @@
++ 	bool want = bgmac->dma_dev_acp && READ_ONCE(bgmac_dma_coherent);
++ 	int err;
++ 
++-	if (want == bgmac->dma_coherent && bgmac->tx_ring[0].cpu_base)
++-		return 0;
+++	bgmac->dma_err_dumped = false;
+++	bgmac->dma_noprefetch = READ_ONCE(bgmac_dma_acp_noprefetch);
+++
+++	if (want == bgmac->dma_coherent && bgmac->tx_ring[0].cpu_base) {
+++		if (!want ||
+++		    bgmac->dma_attrs == (READ_ONCE(bgmac_dma_acp_attrs) &
+++					 BGMAC_ACP_DMA_MASK))
+++			return 0;
+++	}
++ 
++ 	bgmac_dma_free(bgmac);
++ 	bgmac->dma_coherent = want;
+++	bgmac->dma_attrs = READ_ONCE(bgmac_dma_acp_attrs) & BGMAC_ACP_DMA_MASK;
+++	if (bgmac->dma_dev_acp && READ_ONCE(bgmac_dma_acp_reset)) {
+++		/* Same sequence as at probe, with the attributes of the new
+++		 * mode present when the core leaves reset.
+++		 */
+++		bgmac_clk_enable(bgmac, want ? bgmac->dma_attrs : 0);
+++		bgmac_chip_intrs_off(bgmac);
+++		bgmac_chip_reset(bgmac);
+++		netdev_info(bgmac->net_dev, "core re-enabled, IOCTL %08x\n",
+++			    bgmac_idm_read(bgmac, BCMA_IOCTL));
+++	}
++ 	bgmac->dma_dev = want ? bgmac->dma_dev_acp : bgmac->dma_dev_plain;
++ 	err = bgmac_dma_alloc(bgmac);
++ 	if (err && want) {
++@@ -1252,6 +1358,11 @@
++ 	netdev_info(bgmac->net_dev, "DMA through the ACP: %s\n",
++ 		    bgmac->dma_coherent ? "coherent, no cache maintenance" :
++ 					  "off");
+++	if (bgmac->dma_dev_acp)
+++		netdev_info(bgmac->net_dev, "core IOCTL %08x, prefetch %s\n",
+++			    bgmac_idm_read(bgmac, BCMA_IOCTL),
+++			    bgmac->dma_coherent && bgmac->dma_noprefetch ?
+++			    "off" : "on");
++ 	return 0;
++ }
++ 
++--- a/drivers/net/ethernet/broadcom/bgmac.h
+++++ b/drivers/net/ethernet/broadcom/bgmac.h
++@@ -476,6 +476,9 @@
++ 	struct device *dma_dev_acp;
++ 	struct device *dma_dev_plain;
++ 	bool dma_coherent;
+++	bool dma_noprefetch;
+++	bool dma_err_dumped;
+++	u32 dma_attrs;
++ 	u32 feature_flags;
++ 
++ 	struct net_device *net_dev;
+diff --git a/target/linux/bcm53xx/patches-6.18/820-tcp-gro-skip-checksum-of-forwarded-fraglist.patch b/target/linux/bcm53xx/patches-6.18/820-tcp-gro-skip-checksum-of-forwarded-fraglist.patch
+new file mode 100644
+index 0000000000..241beaa02d
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/820-tcp-gro-skip-checksum-of-forwarded-fraglist.patch
+@@ -0,0 +1,61 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] tcp: gro: optionally skip the checksum of forwarded fraglist segments
++
++A1470 (J9): the bgmac Ethernet hands its frames up without a verified
++checksum, so TCP GRO sums every segment of a flow bridged to the Wi-Fi
++(15 % of the samples of both cores at 500 Mbit/s). With fraglist GRO the
++segments of a flow without a local socket are kept as they are and leave
++with their own checksums. gro_flist_nocsum (core parameter, off by default,
++writable at run time) skips the validation for them.
++
++---
++--- a/net/ipv4/tcp_offload.c
+++++ b/net/ipv4/tcp_offload.c
++@@ -452,13 +452,37 @@
++ 		sock_gen_put(sk);
++ }
++ 
+++/*
+++ * A1470: skip the checksum validation of the segments that fraglist GRO keeps
+++ * as they are (no local socket: the flow is forwarded, typically bridged to
+++ * the Wi-Fi). They leave the box with their own checksums, which the
+++ * receiving host verifies. Off by default; at run time:
+++ *   /sys/module/kernel/parameters/gro_flist_nocsum
+++ */
+++static bool gro_flist_nocsum;
+++core_param(gro_flist_nocsum, gro_flist_nocsum, bool, 0644);
+++
++ INDIRECT_CALLABLE_SCOPE
++ struct sk_buff *tcp4_gro_receive(struct list_head *head, struct sk_buff *skb)
++ {
+++	bool flist_checked = false;
++ 	struct tcphdr *th;
++ 
+++	if (unlikely(READ_ONCE(gro_flist_nocsum) &&
+++		     !NAPI_GRO_CB(skb)->flush &&
+++		     (skb->dev->features & NETIF_F_GRO_FRAGLIST))) {
+++		unsigned int off = skb_gro_offset(skb);
+++
+++		th = skb_gro_header(skb, off + sizeof(*th), off);
+++		if (!th)
+++			goto flush;
+++		tcp4_check_fraglist_gro(head, skb, th);
+++		flist_checked = true;
+++	}
+++
++ 	/* Don't bother verifying checksum if we're going to flush anyway. */
++ 	if (!NAPI_GRO_CB(skb)->flush &&
+++	    !(flist_checked && NAPI_GRO_CB(skb)->is_flist) &&
++ 	    skb_gro_checksum_validate(skb, IPPROTO_TCP,
++ 				      inet_gro_compute_pseudo))
++ 		goto flush;
++@@ -467,7 +491,8 @@
++ 	if (!th)
++ 		goto flush;
++ 
++-	if (unlikely(skb->dev->features & NETIF_F_GRO_FRAGLIST))
+++	if (unlikely(!flist_checked &&
+++		     (skb->dev->features & NETIF_F_GRO_FRAGLIST)))
++ 		tcp4_check_fraglist_gro(head, skb, th);
++ 
++ 	return tcp_gro_receive(head, skb, th);
+diff --git a/target/linux/bcm53xx/patches-6.18/821-udp-gro-skip-checksum-of-forwarded-fraglist.patch b/target/linux/bcm53xx/patches-6.18/821-udp-gro-skip-checksum-of-forwarded-fraglist.patch
+new file mode 100644
+index 0000000000..0fcaf537e2
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/821-udp-gro-skip-checksum-of-forwarded-fraglist.patch
+@@ -0,0 +1,53 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] udp: gro: optionally skip the checksum of forwarded fraglist datagrams
++
++A1470: the bgmac Ethernet hands its frames up without a verified checksum,
++so UDP GRO sums every datagram of a flow routed to the Wi-Fi: 43 % of core 0
++at ~590 Mbit/s of UDP (QUIC-like) routed to a phone (30/11/2026). Same idea
++as 820 for TCP: when no local socket waits for the datagram, fraglist GRO
++keeps it as it is and it leaves with its own checksum, verified by the
++receiving host. gro_flist_nocsum_udp (core parameter, off by default,
++writable at run time) skips the validation for them.
++
++---
++--- a/net/ipv4/udp_offload.c
+++++ b/net/ipv4/udp_offload.c
++@@ -873,6 +873,17 @@
++ 				 sdif, net->ipv4.udp_table, NULL);
++ }
++ 
+++/*
+++ * A1470: skip the checksum validation of the datagrams that fraglist GRO keeps
+++ * as they are when no local socket waits for them (the flow is forwarded,
+++ * typically routed to the Wi-Fi). They leave the box with their own checksums,
+++ * which the receiving host verifies; datagrams for the box itself (DNS, DHCP)
+++ * are still verified. Off by default; at run time:
+++ *   /sys/module/kernel/parameters/gro_flist_nocsum_udp
+++ */
+++static bool gro_flist_nocsum_udp;
+++core_param(gro_flist_nocsum_udp, gro_flist_nocsum_udp, bool, 0644);
+++
++ INDIRECT_CALLABLE_SCOPE
++ struct sk_buff *udp4_gro_receive(struct list_head *head, struct sk_buff *skb)
++ {
++@@ -887,6 +898,12 @@
++ 	if (NAPI_GRO_CB(skb)->flush)
++ 		goto skip;
++ 
+++	if (unlikely(READ_ONCE(gro_flist_nocsum_udp) &&
+++		     (skb->dev->features & NETIF_F_GRO_FRAGLIST) &&
+++		     !skb->encapsulation) &&
+++	    !udp4_gro_lookup_skb(skb, uh->source, uh->dest))
+++		goto lookup_done;	/* no local socket: forwarded, kept as is */
+++
++ 	if (skb_gro_checksum_validate_zero_check(skb, IPPROTO_UDP, uh->check,
++ 						 inet_gro_compute_pseudo))
++ 		goto flush;
++@@ -897,6 +914,7 @@
++ 	if (static_branch_unlikely(&udp_encap_needed_key))
++ 		sk = udp4_gro_lookup_skb(skb, uh->source, uh->dest);
++ 
+++lookup_done:
++ 	pp = udp_gro_receive(head, skb, uh, sk);
++ 	return pp;
++ 

@@ -1,0 +1,235 @@
+From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
+Subject: [PATCH] net: bgmac: optional coherent DMA through the ACP on BCM53018
+
+On Northstar the GMAC cores can reach memory through the accelerator
+coherency port of the Cortex-A9: the cache and user attributes of their
+bus accesses sit in the I/O control register of the core wrapper
+(BCMA_IOCTL, bits 10:7, 19:16, 25:20 and 31:26). With these set, the
+caches stay coherent with the DMA traffic and no cache maintenance is
+needed for DMA buffers. The vendor firmware of the Apple A1470 (BCM53018)
+sets them and does no cache maintenance at all for its Ethernet DMA;
+mainline does the same for the sister SoC (bgmac-platform.c keeps these
+bits, bcm-nsp.dtsi marks the cores dma-coherent).
+
+Through bcma the core reset rewrites the whole register, so the
+attributes are lost (read on the device: 0x00000045 on the core in use,
+0x3fff07c5 on the untouched ones) and every buffer goes through the cache
+maintenance of this SoC, which is slow: 15 to 38 % of the CPU time of a
+forwarded or received stream in the profiles of the a1470 project.
+
+Add a mode, off by default, selected by the bgmac.dma_coherent parameter
+when the interface is brought up:
+
+ - the bus attributes are set to the vendor firmware's values (cacheable
+   and bufferable both ways, user bits set), and set again after each
+   core reset;
+ - buffers and descriptor rings are mapped through a device marked
+   dma_coherent (the bcma core's own device, unused otherwise), so the DMA
+   API does no cache maintenance and the rings live in cached memory.
+
+The two halves must go together. With the attributes set and the
+maintenance kept, an invalidation after a transfer could throw away a
+cache line holding the only up-to-date copy of the received data; with
+the maintenance dropped and the attributes cleared, the CPU would read
+stale lines. Hence the switch at open time only, with the interface
+down, the DMA engines stopped and nothing mapped; the rings are
+reallocated in the memory of the new mode.
+
+With the parameter left at 0 nothing changes: same device, same register
+value, same code path.
+
+Tried on the A1470 on 2026-11-24 with the usual Northstar memory layout
+(128 MiB of low memory seen through its alias at 0, the rest at
+0x88000000): the core raises a descriptor protocol error as soon as it is
+started, so it does not see the descriptors the CPU has just written to
+cached memory. The vendor firmware runs with all its memory at
+0x80000000, the native address of the RAM, and uses those addresses for
+DMA. Presumably the coherency port only serves, or only makes sense for,
+addresses the CPU and the core share. The mode is therefore only offered
+when the kernel itself runs at 0x80000000 (PHYS_OFFSET), which no image
+does yet: with today's layout the parameter is inert.
+
+Signed-off-by: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/broadcom/bgmac.h
++++ b/drivers/net/ethernet/broadcom/bgmac.h
+@@ -394,6 +394,17 @@
+ #define BGMAC_FEAT_CC7_IF_TYPE_RGMII	BIT(19)
+ #define BGMAC_FEAT_IDM_MASK		BIT(20)
+ 
++/* Bus attributes of the core's DMA accesses, in BCMA_IOCTL: cache attribute
++ * of its writes and of its reads, user attribute of both. With "cacheable
++ * and bufferable" both ways and the user bits set, the accesses go through
++ * the Cortex-A9 accelerator coherency port: the caches stay coherent with
++ * the DMA traffic.
++ */
++#define BGMAC_ACP_DMA_MASK		((0xf << 7) | (0xf << 16) | \
++					 (0x3f << 20) | (0xfU << 26))
++#define BGMAC_ACP_DMA_ATTRS		((0x3 << 7) | (0x3 << 16) | \
++					 (0x3f << 20) | (0xfU << 26))
++
+ struct bgmac_slot_info {
+ 	union {
+ 		struct sk_buff *skb;
+@@ -458,6 +469,13 @@
+ 
+ 	struct device *dev;
+ 	struct device *dma_dev;
++	/* Coherent DMA through the ACP: the device that maps without cache
++	 * maintenance (NULL where unsupported), the ordinary one, and the
++	 * mode in use. dma_dev is one of the two.
++	 */
++	struct device *dma_dev_acp;
++	struct device *dma_dev_plain;
++	bool dma_coherent;
+ 	u32 feature_flags;
+ 
+ 	struct net_device *net_dev;
+--- a/drivers/net/ethernet/broadcom/bgmac-bcma.c
++++ b/drivers/net/ethernet/broadcom/bgmac-bcma.c
+@@ -136,6 +136,25 @@
+ 
+ 	bgmac->bcma.core = core;
+ 	bgmac->dma_dev = core->dma_dev;
++#ifdef CONFIG_ARM
++	/* Only where the vendor firmware has been seen to rely on it (Apple
++	 * A1470). The core's own device is used for nothing else: it becomes
++	 * the coherent DMA device, used when bgmac.dma_coherent is set.
++	 *
++	 * Tried on that device with the usual Northstar memory layout (low
++	 * memory seen through its alias at 0): the core reports a descriptor
++	 * protocol error at once, it does not see what the CPU has written.
++	 * The vendor firmware runs with all its memory at 0x80000000, the
++	 * native address of the RAM; coherency through the ACP presumably
++	 * needs the CPU and the core to use those same addresses. Until
++	 * that is settled, only offer the mode to a kernel running there.
++	 */
++	if (core->bus->chipinfo.id == BCMA_CHIP_ID_BCM53018 &&
++	    PHYS_OFFSET >= 0x80000000 && core->dev.dma_mask) {
++		core->dev.dma_coherent = true;
++		bgmac->dma_dev_acp = &core->dev;
++	}
++#endif
+ 	bgmac->irq = core->irq;
+ 
+ 	bcma_set_drvdata(core, bgmac);
+--- a/drivers/net/ethernet/broadcom/bgmac.c
++++ b/drivers/net/ethernet/broadcom/bgmac.c
+@@ -18,6 +18,18 @@
+ #include <net/dsa.h>
+ #include "bgmac.h"
+ 
++/* On SoCs whose GMAC can reach memory through the Cortex-A9 accelerator
++ * coherency port, the caches stay coherent with the DMA traffic: buffers and
++ * rings can live in ordinary cached memory, without the per-buffer cache
++ * maintenance, which is slow there. Both halves go together: with the bus
++ * attributes set, an invalidation after a transfer could throw away the only
++ * up-to-date copy of the data. Off by default. Read when the interface is
++ * brought up, so it only changes with the interface down.
++ */
++static bool bgmac_dma_coherent;
++module_param_named(dma_coherent, bgmac_dma_coherent, bool, 0644);
++MODULE_PARM_DESC(dma_coherent, "Coherent DMA through the ACP where supported (takes effect when the interface is brought up)");
++
+ static bool bgmac_wait_value(struct bgmac *bgmac, u16 reg, u32 mask,
+ 			     u32 value, int timeout)
+ {
+@@ -597,6 +609,7 @@
+ 	size = num_slots * sizeof(struct bgmac_dma_desc);
+ 	dma_free_coherent(dma_dev, size, ring->cpu_base,
+ 			  ring->dma_base);
++	ring->cpu_base = NULL;
+ }
+ 
+ static void bgmac_dma_cleanup(struct bgmac *bgmac)
+@@ -917,6 +930,23 @@
+ }
+ 
+ /* http://bcm-v4.sipsolutions.net/mac-gbit/gmac/chipreset */
++/* Bus attributes of the DMA accesses, to match the mode in use. The core
++ * reset rewrites the whole register, so this runs after each of them.
++ */
++static void bgmac_acp_dma_attrs(struct bgmac *bgmac)
++{
++	u32 ioctl;
++
++	if (!bgmac->dma_dev_acp)
++		return;
++
++	ioctl = bgmac_idm_read(bgmac, BCMA_IOCTL);
++	ioctl &= ~BGMAC_ACP_DMA_MASK;
++	if (bgmac->dma_coherent)
++		ioctl |= BGMAC_ACP_DMA_ATTRS;
++	bgmac_idm_write(bgmac, BCMA_IOCTL, ioctl);
++}
++
+ static void bgmac_chip_reset(struct bgmac *bgmac)
+ {
+ 	u32 cmdcfg_sr;
+@@ -1042,6 +1072,8 @@
+ 		bgmac->mii_bus->reset(bgmac->mii_bus);
+ 
+ 	netdev_reset_queue(bgmac->net_dev);
++
++	bgmac_acp_dma_attrs(bgmac);
+ }
+ 
+ static void bgmac_chip_intrs_on(struct bgmac *bgmac)
+@@ -1186,6 +1218,38 @@
+  * net_device_ops
+  **************************************************/
+ 
++/* Interface down, core just reset: no buffer is mapped and the DMA engines
++ * are stopped. The rings move to the memory of the new mode.
++ */
++static int bgmac_dma_set_mode(struct bgmac *bgmac)
++{
++	bool want = bgmac->dma_dev_acp && READ_ONCE(bgmac_dma_coherent);
++	int err;
++
++	if (want == bgmac->dma_coherent && bgmac->tx_ring[0].cpu_base)
++		return 0;
++
++	bgmac_dma_free(bgmac);
++	bgmac->dma_coherent = want;
++	bgmac->dma_dev = want ? bgmac->dma_dev_acp : bgmac->dma_dev_plain;
++	err = bgmac_dma_alloc(bgmac);
++	if (err && want) {
++		bgmac->dma_coherent = false;
++		bgmac->dma_dev = bgmac->dma_dev_plain;
++		err = bgmac_dma_alloc(bgmac);
++	}
++	if (err) {
++		netdev_err(bgmac->net_dev, "Unable to alloc memory for DMA\n");
++		return err;
++	}
++
++	bgmac_acp_dma_attrs(bgmac);
++	netdev_info(bgmac->net_dev, "DMA through the ACP: %s\n",
++		    bgmac->dma_coherent ? "coherent, no cache maintenance" :
++					  "off");
++	return 0;
++}
++
+ static int bgmac_open(struct net_device *net_dev)
+ {
+ 	struct bgmac *bgmac = netdev_priv(net_dev);
+@@ -1193,6 +1257,10 @@
+ 
+ 	bgmac_chip_reset(bgmac);
+ 
++	err = bgmac_dma_set_mode(bgmac);
++	if (err)
++		return err;
++
+ 	err = bgmac_dma_init(bgmac);
+ 	if (err)
+ 		return err;
+@@ -1536,6 +1604,7 @@
+ 
+ 	bgmac_chip_reset(bgmac);
+ 
++	bgmac->dma_dev_plain = bgmac->dma_dev;
+ 	err = bgmac_dma_alloc(bgmac);
+ 	if (err) {
+ 		dev_err(bgmac->dev, "Unable to alloc memory for DMA\n");

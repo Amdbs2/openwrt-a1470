@@ -1,0 +1,40 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(/@PROJET@/dumps/**)",
+      "Read(/@PROJET@/tools/**)",
+      "Read(/@PROJET@/salle-blanche/**)",
+      "Read(/@PROJET@/docs/recherche/wl/**)",
+      "Read(/@PROJET@/vendor/**)",
+      "Read(/@OPENWRT@/dl/**)",
+      "Read(/@PROJET@/openwrt-patches/**)",
+      "Read(/@OPENWRT@/package/utils/a1470-fwcutter/**)",
+      "Read(/@OPENWRT@/build_dir/target-arm_cortex-a9_musl_eabi/a1470-fwcutter/**)",
+      "Agent",
+      "WebSearch"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "denyRead": [
+        "@PROJET@/dumps",
+        "@PROJET@/tools",
+        "@PROJET@/salle-blanche",
+        "@PROJET@/docs/recherche/wl",
+        "@PROJET@/vendor",
+        "@OPENWRT@/dl",
+        "@PROJET@/openwrt-patches",
+        "@OPENWRT@/package/utils/a1470-fwcutter",
+        "@OPENWRT@/build_dir/target-arm_cortex-a9_musl_eabi/a1470-fwcutter"
+      ]
+    },
+    "excludedCommands": [
+      "@PROJET@/bin/owrt *",
+      "@PROJET@/bin/tc-ssh *",
+      "@PROJET@/bin/borne-module *"
+    ]
+  }
+}

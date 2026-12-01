@@ -1,0 +1,17 @@
+# Noms acceptés par noms-libres.sh bien qu'absents des sources libres et de
+# la NVRAM de la borne : noms de variables NVRAM que le pilote peut lire
+# (interface des données de carte, permise par les missions des lecteurs),
+# absents de la NVRAM de cette borne. Un nom par ligne.
+# ampdu_ps_retry_limit (spec 20) : le pilote libre ne la lit pas ; gardée
+# pour dire l'origine d'un bit de l'en-tête d'émission.
+rmax
+cckdigfilttype
+extpagain2g
+extpagain5g
+swctrlmap
+swctrlmap_2g
+swctrlmap_5g
+swctrlmapext_2g
+swctrlmapext_5g
+vendid
+ampdu_ps_retry_limit

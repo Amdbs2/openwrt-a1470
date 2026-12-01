@@ -1,0 +1,75 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Borne A1470, image « sélecteur » : le système tourne en RAM, les réglages
+# sont gardés dans la partition « config » de flash1.
+#   a1470-config sauve      enregistre les réglages actuels (à lancer après
+#                           chaque changement que l'on veut garder)
+#   a1470-config restaure   les remet en place (fait au démarrage)
+#   a1470-config etat       dit ce que contient la partition
+#   a1470-config efface     revient aux réglages d'usine de l'image
+# Format : en-tête de 128 octets « A147CFG1 <taille> <sha256> », puis
+# une archive tar.gz des fichiers que sysupgrade garderait.
+
+ENTETE=128
+
+part() {
+	sed -n 's/^\(mtd[0-9]*\):.*"config"$/\1/p' /proc/mtd
+}
+
+lit() {		# rend l'archive sur la sortie si elle est valide
+	p="$(part)"; [ -n "$p" ] || return 2
+	set -- $(dd if="/dev/${p}ro" bs=$ENTETE count=1 2>/dev/null | tr -d '\377\000' | head -n 1)
+	[ "$1" = A147CFG1 ] || return 1
+	taille="$2"; somme="$3"
+	[ "$taille" -gt 0 ] 2>/dev/null || return 1
+	dd if="/dev/${p}ro" bs=$ENTETE skip=1 2>/dev/null | head -c "$taille" > /tmp/a1470-config.tgz
+	[ "$(sha256sum /tmp/a1470-config.tgz | cut -d' ' -f1)" = "$somme" ] || {
+		rm -f /tmp/a1470-config.tgz; return 3; }
+}
+
+case "$1" in
+sauve)
+	p="$(part)"; [ -n "$p" ] || { echo "pas de partition « config »" >&2; exit 1; }
+	# Même liste que sysupgrade (qui refuse de sauvegarder depuis un
+	# système en RAM) : /lib/upgrade/keep.d et /etc/sysupgrade.conf
+	liste="$(cat /lib/upgrade/keep.d/* /etc/sysupgrade.conf 2>/dev/null | sed -e 's/#.*//' -e '/^[[:space:]]*$/d')"
+	existants=
+	for f in $liste; do [ -e "$f" ] && existants="$existants $f"; done
+	[ -n "$existants" ] || { echo "rien à enregistrer" >&2; exit 1; }
+	tar -czf /tmp/a1470-sauve.tgz $existants 2>/dev/null
+	[ -s /tmp/a1470-sauve.tgz ] || { echo "archive vide" >&2; exit 1; }
+	taille="$(wc -c < /tmp/a1470-sauve.tgz)"
+	max=$(( $(cat "/sys/class/mtd/$p/size") - ENTETE ))
+	[ "$taille" -le "$max" ] || { echo "réglages trop gros : $taille > $max octets" >&2; exit 1; }
+	somme="$(sha256sum /tmp/a1470-sauve.tgz | cut -d' ' -f1)"
+	{ printf '%-127s\n' "A147CFG1 $taille $somme"; cat /tmp/a1470-sauve.tgz; } > /tmp/a1470-sauve.img
+	mtd -q write /tmp/a1470-sauve.img config || exit 1
+	rm -f /tmp/a1470-sauve.tgz /tmp/a1470-sauve.img
+	if lit; then rm -f /tmp/a1470-config.tgz; echo "réglages enregistrés ($taille octets)"
+	else echo "relecture incorrecte : réglages NON enregistrés" >&2; exit 1; fi
+	;;
+restaure)
+	lit; r=$?
+	case $r in
+	0) tar -xzf /tmp/a1470-config.tgz -C / && logger -t a1470-config "réglages restaurés"
+	   rm -f /tmp/a1470-config.tgz ;;
+	1) logger -t a1470-config "pas de réglages enregistrés : réglages de l'image" ;;
+	*) logger -t a1470-config "réglages illisibles (code $r) : réglages de l'image" ;;
+	esac
+	;;
+etat)
+	lit; r=$?
+	case $r in
+	0) echo "réglages enregistrés : $(wc -c < /tmp/a1470-config.tgz) octets"; tar -tzf /tmp/a1470-config.tgz; rm -f /tmp/a1470-config.tgz ;;
+	1) echo "aucun réglage enregistré" ;;
+	2) echo "pas de partition « config » (image sans sélecteur ?)" ;;
+	*) echo "réglages présents mais somme de contrôle fausse" ;;
+	esac
+	;;
+efface)
+	mtd -q erase config && echo "réglages effacés : réglages de l'image au prochain démarrage"
+	;;
+*)
+	sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2
+	;;
+esac

@@ -1,0 +1,27 @@
+# Outils tiers volumineux (Ghidra…)
+tools/
+
+# Dumps et firmwares Apple/Broadcom : ne jamais committer (droit d'auteur)
+dumps/
+*.bin
+*.basebinary
+
+__pycache__/
+
+# Clones tiers (vendor/TimeCapsuleSMB : dépôt amont, clés modèles)
+vendor/
+
+# Valeurs propres à l'exemplaire (MAC, SSID, clés d'hôte) : ne pas versionner
+.tc-host
+ssh/known_hosts
+ssh/ctl-*
+docs/inspection/materiel.txt
+
+# Salle blanche du pilote wl : brouillons du lecteur, refus, journal des barrières (jamais versionnés)
+/salle-blanche/
+
+# Journaux de Ghidra lancé en mode headless depuis la racine
+ghidra.log
+
+# Poste témoin : adresses MAC des radios de la borne (bin/temoin-wifi)
+.temoin-mac

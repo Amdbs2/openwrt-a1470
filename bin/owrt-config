@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Prépare l'arbre OpenWrt pour la borne : .config (graine donnée en argument,
+# défaut a1470.config ; image de service : a1470-service-essai4.config),
+# fichiers ajoutés à l'image (files/) et clé SSH publique autorisée.
+#   OWRT_SSH_KEY : clé publique à autoriser (défaut ~/.ssh/id_ed25519.pub, clé dédiée, plan 3.5)
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+src="${OWRT_SRC:-$HOME/dev/openwrt}"
+key="${OWRT_SSH_KEY:-$HOME/.ssh/id_ed25519.pub}"
+
+[ -f "$key" ] || { echo "clé publique introuvable : $key" >&2; exit 1; }
+
+rm -rf "$src/files"
+cp -a "$here/outillage/openwrt/files" "$src/files"
+mkdir -p "$src/files/etc/dropbear"
+install -m 600 "$key" "$src/files/etc/dropbear/authorized_keys"
+chmod 755 "$src/files/etc/uci-defaults/"*
+
+graine="${1:-$here/outillage/openwrt/a1470.config}"
+[ -f "$graine" ] || { echo "graine introuvable : $graine" >&2; exit 1; }
+cp "$graine" "$src/.config"
+"$here/bin/owrt" make defconfig
+grep -E '^CONFIG_TARGET_(bcm53xx_generic_DEVICE_apple_a1470|ROOTFS_INITRAMFS)=' "$src/.config"

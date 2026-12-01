@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Borne A1470 : règle le ventilateur (pwm-fan) d'après la sonde la plus
+# chaude de l'EMC1413. Sans lecture de température : ventilateur à fond.
+# Paliers provisoires (19/11/2026), à revoir avec le disque dur en place.
+
+trouve() {
+	for h in /sys/class/hwmon/hwmon*; do
+		[ "$(cat "$h/name" 2>/dev/null)" = "$1" ] && { echo "$h"; return; }
+	done
+}
+
+fan="$(trouve pwmfan)"
+[ -n "$fan" ] || exit 1
+ancien=
+while :; do
+	sonde="$(trouve emc1413)"
+	max=
+	for f in "$sonde"/temp*_input; do
+		t="$(cat "$f" 2>/dev/null)" || continue
+		[ -n "$t" ] || continue
+		{ [ -z "$max" ] || [ "$t" -gt "$max" ]; } && max="$t"
+	done
+	if [ -z "$sonde" ] || [ -z "$max" ]; then pwm=255
+	elif [ "$max" -lt 45000 ]; then pwm=60
+	elif [ "$max" -lt 55000 ]; then pwm=110
+	elif [ "$max" -lt 65000 ]; then pwm=170
+	else pwm=255
+	fi
+	if [ "$pwm" != "$ancien" ]; then
+		echo "$pwm" > "$fan/pwm1"
+		logger -t a1470-ventilateur "température ${max:-inconnue}, pwm $pwm"
+		ancien="$pwm"
+	fi
+	sleep 10
+done

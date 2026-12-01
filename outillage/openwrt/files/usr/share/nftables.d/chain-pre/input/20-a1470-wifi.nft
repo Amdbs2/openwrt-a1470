@@ -1,0 +1,4 @@
+# Points d'accès de a1470-wifi en mode routé (wl5, wl2) : DHCP et services de
+# la borne. Fichier inclus par fw4 : la règle survit à « fw4 reload », ce que
+# l'ancienne « nft insert » ne faisait pas (DHCP perdu le 26/11/2026).
+iifname { "wl2", "wl5" } accept comment "a1470-wifi"

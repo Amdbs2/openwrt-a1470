@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Borne A1470 : adresses MAC Ethernet d'après la NVRAM d'Apple (variable
+# « ethaddr » de la partition apple-nvram), au lieu de l'adresse tirée au
+# hasard par bgmac. LAN = ethaddr, comme sous le firmware Apple ; WAN = la
+# même avec le bit « administrée localement », faute de connaître celle
+# d'Apple. Sans NVRAM lisible, ne change rien.
+n="$(sed -n 's/^mtd\([0-9]*\):.*"apple-nvram"$/\1/p' /proc/mtd)"
+[ -n "$n" ] || exit 0
+mac="$(strings "/dev/mtd${n}ro" | sed -n 's/^ethaddr=//p' | head -n 1 | tr 'A-F' 'a-f')"
+echo "$mac" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || exit 0
+wan="$(printf '%02x' $(( 0x${mac%%:*} | 2 ))):${mac#*:}"
+for s in $(uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p"); do
+	uci set "network.$s.macaddr=$mac"
+done
+uci -q get network.wan >/dev/null && uci set "network.wan.macaddr=$wan"
+uci -q get network.wan6 >/dev/null && uci set "network.wan6.macaddr=$wan"
+uci commit network
+exit 0

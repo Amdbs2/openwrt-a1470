@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SSH vers la Time Capsule (OpenSSH ancien : ssh-rsa/SHA-1, kex DH group14-sha1).
+# Usage : bin/tc-ssh [commande…]
+# Hôte : TC_HOST, sinon le contenu de .tc-host à la racine du dépôt (non versionné :
+# l'adresse dérive de la MAC de l'exemplaire).
+# Connexion partagée : la première commande demande le mot de passe, les
+# suivantes réutilisent la connexion pendant 4 h (ssh/ctl-*, non versionné).
+# Pour l'ouvrir depuis un terminal : bin/tc-ssh true
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+host="${TC_HOST:-$(cat "$here/.tc-host" 2>/dev/null || true)}"
+[ -n "$host" ] || { echo "définir TC_HOST ou créer $here/.tc-host" >&2; exit 1; }
+mkdir -p "$here/ssh"
+# Fedora/RHEL : les crypto-policies refusent SHA-1 ; ce fichier le rouvre pour ce seul ssh.
+[ -f /etc/pki/tls/openssl.cnf ] && export OPENSSL_CONF="$here/ssh/openssl-sha1.cnf"
+exec ssh \
+  -o HostKeyAlgorithms=+ssh-rsa \
+  -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+  -o KexAlgorithms=+diffie-hellman-group14-sha1 \
+  -o UserKnownHostsFile="$here/ssh/known_hosts" \
+  -o StrictHostKeyChecking=accept-new \
+  -o ControlMaster=auto \
+  -o ControlPath="$here/ssh/ctl-%C" \
+  -o ControlPersist=4h \
+  "root@$host" "$@"
