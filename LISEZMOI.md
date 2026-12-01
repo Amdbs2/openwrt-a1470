@@ -37,6 +37,30 @@ Les deux radios sont des Broadcom BCM4360. Jusqu'ici, aucun pilote Linux libre n
 
 La même puce équipe l'AirPort Extreme A1521, les Mac d'environ 2013 à 2015 et plusieurs routeurs Northstar (RT-AC68U, R7000…). Les retours sont bienvenus ; rien n'a été essayé hors de l'A1470.
 
+## Feuille de route
+
+### Chantiers en cours
+
+- **v0.2, le pilote Wi-Fi.** Il mène déjà les deux radios en point d'accès sur la borne de l'auteur. Avant de le publier : construire le paquet Wi-Fi avec ses étapes d'installation, épingler ce paquet par son SHA-256 (aujourd'hui, le service charge des modules noyau depuis la première clé USB qui porte un paquet, ce dont une personne ayant accès à la borne pourrait abuser), et faire des réglages éprouvés du pilote ses valeurs par défaut.
+- **Sécurité du pilote.** Une version instrumentée par UBSan a tourné sur la borne sans aucun rapport. Reste à faire : du fuzzing du chemin de réception (désagrégation A-MSDU, analyse des descripteurs et des longueurs) avec libFuzzer sur un PC, puis une séance de trames malformées par l'air, et KFENCE dans la prochaine image.
+- **Charge du processeur.** En Wi-Fi montant à pleine vitesse, le cœur qui sert les radios est occupé à environ 90 % ; la réception sans copie est écrite et en évaluation. Le routage filaire à 890 Mbit/s occupe l'autre cœur à 95-98 %.
+
+### Ce qui manque
+
+- **Canaux DFS (52 à 140)** : la détection radar est écrite, l'émission sur ces canaux n'est pas ouverte ; le point d'accès 5 GHz utilise les canaux 36 à 48.
+- **Les règles d'autres pays** que la table « EU », et toute mesure de la puissance rayonnée.
+- **Le disque interne** : vu par Linux, mais pas encore de partage de fichiers ni de service Time Machine.
+- **Une interface web** (LuCI n'est pas dans l'image, pour la place) et **des images toutes faites** : tout se construit depuis les sources.
+- **Un démarrage plus robuste** : sélecteur isolé dans son propre bloc de flash et chien de garde matériel avec compteur de démarrages, qui bascule tout seul.
+- **D'autres bornes et d'autres versions du firmware** : une seule A1470, sous le firmware Apple 7.7.3, a été essayée.
+- **Du matériel inemployé** : le capteur de courant et l'accéléromètre sur I2C n'ont pas de pilote ; le capteur thermique propre au SoC donne une valeur fausse.
+
+### Perspectives
+
+- **Envoi en amont** : le support de la carte A1470 (Ethernet) à OpenWrt d'abord, puis `a1470-fwcutter`, puis l'AC-PHY à Linux (`linux-wireless`), ce qui demandera de publier les spécifications de la salle blanche.
+- **Autres appareils à BCM4360** (AirPort Extreme A1521, Mac de 2013 à 2015, routeurs Northstar) : le pilote est générique, mais il lui faut les tables d'initialisation de la puce, tirées d'un firmware que l'utilisateur possède.
+- **Un microcode d11 libre**, la dernière pièce fermée de la chaîne Wi-Fi, à long terme.
+
 ## Installation
 
 Lire d'abord [docs/installation.md](docs/installation.md) en entier. En bref : ouvrir le SSH du firmware Apple, sauvegarder toute la flash, construire l'image, écrire la seconde banque, puis basculer les 8 derniers octets de la première. Compter un après-midi.

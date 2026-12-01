@@ -37,6 +37,30 @@ The two radios are Broadcom BCM4360 chips. No free Linux driver could run their 
 
 The same chip sits in the AirPort Extreme A1521, in Macs from about 2013 to 2015 and in several Northstar routers (RT-AC68U, R7000…). Reports are welcome; nothing outside the A1470 has been tried.
 
+## Roadmap
+
+### In progress
+
+- **v0.2, the Wi-Fi driver.** It already runs both radios as access points on the author's unit. Before publishing: build the Wi-Fi package with its install steps, pin the package by its SHA-256 (today the service loads kernel modules from the first USB stick that carries a package, which a person with physical access could abuse), and make the driver's tuned settings its defaults.
+- **Security of the driver.** A version instrumented with UBSan has run on the unit with no report. Still to do: fuzzing of the receive path (A-MSDU de-aggregation, descriptor and length parsing) with libFuzzer on a PC, then a session of malformed frames over the air, and KFENCE in the next image.
+- **CPU load.** At full Wi-Fi uplink, the core that serves the radios is about 90 % busy; zero-copy reception is written and being evaluated. Wired routing at 890 Mbit/s keeps the other core at 95 to 98 %.
+
+### Missing
+
+- **DFS channels (52 to 140)**: radar detection is written, transmission on these channels is not enabled; the 5 GHz access point uses channels 36 to 48.
+- **Country rules other than the EU** table, and any measurement of radiated power.
+- **The internal disk**: seen by Linux, but no file sharing or Time Machine service yet.
+- **A web interface** (LuCI is not in the image, to keep it small) and **ready-made images**: everything is built from source.
+- **A more robust boot**: a selector isolated in its own flash block and a hardware watchdog with a boot counter that falls back automatically.
+- **Other units and firmware versions**: only one A1470 with Apple firmware 7.7.3 has been tried.
+- **Unused hardware**: the current sensor and the accelerometer on I2C have no driver; the SoC's own thermal sensor reads a wrong value.
+
+### Next steps
+
+- **Upstream**: the A1470 board support (Ethernet) to OpenWrt first, then `a1470-fwcutter`, then the AC-PHY to Linux (`linux-wireless`), which will need the clean-room specifications to be published.
+- **Other BCM4360 devices** (AirPort Extreme A1521, Macs of 2013 to 2015, Northstar routers): the driver itself is generic, but it needs the chip's init tables from a firmware the user owns.
+- **A free d11 microcode**, the last closed piece of the Wi-Fi chain, as a long-term goal.
+
 ## Install
 
 Read [docs/install.md](docs/install.md) entirely first. In short: enable SSH on the Apple firmware, back up the whole flash, build the image, write the second bank, then flip the last 8 bytes of the first bank. Expect an afternoon.
