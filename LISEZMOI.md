@@ -6,6 +6,13 @@ Linux (OpenWrt, noyau 6.18) sur l'AirPort Time Capsule de 5e génération (modè
 
 > **État en décembre 2026.** Cette première version (v0.1) couvre le système de base : le sélecteur de démarrage, OpenWrt avec l'Ethernet, le commutateur, l'USB, le SATA, les ventilateurs et les LED. **Le pilote Wi-Fi n'est pas dans la v0.1** ; il arrive avec la v0.2, voir [Wi-Fi](#wi-fi). Essayé sur une seule A1470.
 
+## Corrections de la v0.1.2
+
+Si vous avez construit une image avec la v0.1 ou la v0.1.1, reconstruisez-la avec la v0.1.2.
+
+- **L'image de `flash1` construite en suivant le guide ne démarrait pas.** L'arbre matériel décrit la mémoire à `0x80000000`, mais `construit.py` faisait copier le noyau par le sélecteur à `0x01000000`. Le noyau meurt alors avant tout affichage : pas de ventilateur, pas de lien Ethernet. La borne reste récupérable : tenir le bouton reset pendant le clignotement vert lance le firmware Apple. `construit.py` lit maintenant la base de la mémoire dans l'arbre matériel et en déduit l'adresse de chargement (`0x81000000`) ; une valeur de `--charge` contraire à l'arbre matériel est refusée.
+- **Deux machines branchées sur deux prises LAN différentes ne se joignaient pas.** L'amorceur laisse les ports 0 à 4 du switch protégés (registre page 0x00, adresse 0x24) : ils ne parlent qu'au processeur, et le pilote `b53` ne lève jamais cette protection. Chaque machine câblée joignait pourtant la borne et le Wi-Fi. Le nouveau patch noyau `721-net-dsa-b53-clear-protected-ports-on-Northstar.patch` (dans `openwrt/a1470.patch`) la lève, comme le fait le firmware Apple.
+
 ## Ce qui marche
 
 | Partie                                                  | État                                                                                                                                                                                                        |

@@ -1779,3 +1779,56 @@ index 0000000000..0fcaf537e2
 + 	pp = udp_gro_receive(head, skb, uh, sk);
 + 	return pp;
 + 
+diff --git a/target/linux/bcm53xx/patches-6.18/721-net-dsa-b53-clear-protected-ports-on-Northstar.patch b/target/linux/bcm53xx/patches-6.18/721-net-dsa-b53-clear-protected-ports-on-Northstar.patch
+new file mode 100644
+index 0000000000..3a487f440a
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/721-net-dsa-b53-clear-protected-ports-on-Northstar.patch
+@@ -0,0 +1,47 @@
++From: Amdbs2 <19472224+Amdbs2@users.noreply.github.com>
++Subject: [PATCH] net: dsa: b53: clear protected ports on Northstar
++
++On the Apple AirPort Time Capsule A1470 (BCM53019), the boot loader
++leaves the protected port selection register (page 0x00, offset 0x24)
++at 0x001f: ports 0 to 4 are protected and may only talk to unprotected
++ports, i.e. the CPU ports. b53 never writes this register, so bridged
++LAN ports cannot forward to each other in hardware, while each of them
++still reaches the CPU. Since the bridge marks frames from these ports
++as already forwarded by the switch, the software bridge does not help
++either: wired hosts on different LAN ports cannot reach each other.
++
++The vendor firmware clears this register after its switch reset. Do
++the same on Northstar switches.
++
++---
++--- a/drivers/net/dsa/b53/b53_regs.h
+++++ b/drivers/net/dsa/b53/b53_regs.h
++@@ -127,6 +127,11 @@
++ #define B53_SWITCH_CTRL			0x22
++ #define  B53_MII_DUMB_FWDG_EN		BIT(6)
++ 
+++/* Protected port selection (16 bit): a protected port only talks to
+++ * unprotected ports.
+++ */
+++#define B53_PROTECTED_PORT_SEL		0x24
+++
++ /* (16 bit) */
++ #define B53_UC_FLOOD_MASK		0x32
++ #define B53_MC_FLOOD_MASK		0x34
++--- a/drivers/net/dsa/b53/b53_common.c
+++++ b/drivers/net/dsa/b53/b53_common.c
++@@ -1071,6 +1071,14 @@
++ 		}
++ 	}
++ 
+++	/* The boot loader may leave user ports protected, which only lets
+++	 * them talk to the CPU port: bridged ports then cannot forward to
+++	 * each other in hardware. Clear the protection, like the vendor
+++	 * firmware does after its switch reset.
+++	 */
+++	if (is5301x(dev))
+++		b53_write16(dev, B53_CTRL_PAGE, B53_PROTECTED_PORT_SEL, 0);
+++
++ 	b53_enable_mib(dev);
++ 	b53_enable_stp(dev);
++ 

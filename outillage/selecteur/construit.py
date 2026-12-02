@@ -89,6 +89,10 @@ def partitions_selecteur(blob, dtc):
         open(src, "wb").write(dtb)
         dts = subprocess.run([dtc, "-q", "-I", "dtb", "-O", "dts", src],
                              check=True, capture_output=True, text=True).stdout
+        m = re.search(r'memory@[0-9a-f]+ \{[^}]*?reg = <(0x[0-9a-f]+) ', dts)
+        if not m:
+            die("nœud memory introuvable dans l'arbre matériel")
+        base = int(m.group(1), 16)
         for label in ("kernel", "rootfs"):
             dts, n = re.subn(r'\t+partition@[0-9a-f]+ \{\n\t+label = "%s";\n'
                              r'(?:\t+[^\n}]*\n)*\t+\};\n\n?' % label, "", dts)
@@ -110,7 +114,7 @@ def partitions_selecteur(blob, dtc):
         dts = dts[:m.start()] + nouvelles + dts[m.start():]
         subprocess.run([dtc, "-q", "-I", "dts", "-O", "dtb", "-o", dst, "-"],
                        input=dts, check=True, text=True)
-        return zimage + open(dst, "rb").read()
+        return zimage + open(dst, "rb").read(), base
 
 
 def apple_utile(flash0):
@@ -140,11 +144,12 @@ def main():
                     help="durée de la fenêtre de choix, en secondes")
     ap.add_argument("--defaut", choices=["apple", "linux"], required=True,
                     help="système lancé sans appui sur le bouton")
-    ap.add_argument("--charge", type=lambda v: int(v, 0), default=LOAD_ADDR,
-                    help="adresse où le sélecteur copie le blob Linux (défaut "
-                    "0x%08x, par l'alias bas de la mémoire ; 0x81000000 pour "
-                    "un noyau qui tourne à l'adresse native de la mémoire : "
-                    "son arbre matériel doit alors la décrire à 0x80000000)"
+    ap.add_argument("--charge", type=lambda v: int(v, 0), default=None,
+                    help="adresse où le sélecteur copie le blob Linux (défaut : "
+                    "base de la mémoire décrite par l'arbre matériel + "
+                    "0x%08x, soit 0x81000000 pour une mémoire décrite à "
+                    "0x80000000 ; une valeur qui ne correspond pas à l'arbre "
+                    "matériel est refusée : le noyau ne démarrerait pas)"
                     % LOAD_ADDR)
     ap.add_argument("--dtc", help="compilateur d'arbres matériels (défaut : "
                     "celui de l'arbre du noyau OpenWrt)")
@@ -158,7 +163,19 @@ def main():
         None)
     if not dtc:
         die("dtc introuvable : le donner par --dtc")
-    blob = partitions_selecteur(blob_linux(open(a.initramfs, "rb").read()), dtc)
+    blob, base = partitions_selecteur(blob_linux(open(a.initramfs, "rb").read()), dtc)
+    # Le zImage (AUTO_ZRELADDR) déduit la base physique de son adresse de
+    # chargement : elle doit tomber dans la mémoire décrite par l'arbre
+    # matériel, sinon le noyau meurt avant toute console (v0.2 du 02/12/2026,
+    # construite à 0x01000000 pour une mémoire décrite à 0x80000000).
+    attendu = base + LOAD_ADDR
+    if a.charge is None:
+        a.charge = attendu
+    elif a.charge != attendu:
+        die("--charge 0x%08x ne correspond pas à la mémoire de l'arbre matériel "
+            "(base 0x%08x) : attendu 0x%08x" % (a.charge, base, attendu))
+    print("chargement du blob Linux : 0x%08x (mémoire décrite à 0x%08x)"
+          % (a.charge, base))
 
     if tete[4:8] != b"A14S":
         die("magie A14S absente du sélecteur")

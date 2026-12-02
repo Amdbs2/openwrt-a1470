@@ -6,6 +6,13 @@ Linux (OpenWrt, kernel 6.18) on the 5th-generation AirPort Time Capsule (model A
 
 > **Status, December 2026.** This first release (v0.1) covers the base system: the boot selector, OpenWrt with Ethernet, switch, USB, SATA, fans and LEDs. **The Wi-Fi driver is not in v0.1**; it comes in v0.2, see [Wi-Fi](#wi-fi). Tested on one A1470 only.
 
+## Fixes in v0.1.2
+
+If you built an image with v0.1 or v0.1.1, rebuild it with v0.1.2.
+
+- **The `flash1` image built by following the guide did not boot.** The device tree describes the memory at `0x80000000`, but `construit.py` made the selector copy the kernel to `0x01000000`. The kernel then dies before any output: no fan, no Ethernet link. The unit stays recoverable: hold the reset button during the green blinking to start the Apple firmware. `construit.py` now reads the memory base from the device tree and computes the load address from it (`0x81000000`); a `--charge` value that contradicts the device tree is refused.
+- **Hosts on two different LAN ports could not reach each other.** The boot loader leaves switch ports 0 to 4 protected (register page 0x00, offset 0x24), so they only talk to the CPU, and the `b53` driver never clears it. Each wired host still reached the router and the Wi-Fi. New kernel patch `721-net-dsa-b53-clear-protected-ports-on-Northstar.patch` (in `openwrt/a1470.patch`) clears it, as the Apple firmware does.
+
 ## What works
 
 | Part | State |
