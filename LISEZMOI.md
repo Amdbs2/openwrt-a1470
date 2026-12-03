@@ -16,6 +16,10 @@ Linux (OpenWrt, noyau 6.18) sur l'AirPort Time Capsule de 5e génération (modè
 - **Essais de sécurité du pilote** : 8 heures de libFuzzer sur le chemin de réception (14,3 milliards d'exécutions, aucun rapport), une version instrumentée par UBSan passée sur la borne sans aucun rapport, puis 12 085 trames 802.11 malformées envoyées par l'air au point d'accès en marche : aucun plantage, aucune alerte de KFENCE ni du noyau.
 
 
+## v0.2.1
+
+Documentation seulement : [`docs/publication/provenance.md`](docs/publication/provenance.md) énonce une limite de plus de la méthode de salle blanche. Le code du pilote est écrit par un modèle de langage, dont on ne peut pas prouver que les données d'entraînement ne contiennent aucun code Broadcom. Aucun changement de code : les images et le paquet Wi-Fi construits avec la v0.2 restent valables.
+
 ## Corrections de la v0.1.2
 
 Si vous avez construit une image avec la v0.1 ou la v0.1.1, reconstruisez-la avec la v0.1.2.

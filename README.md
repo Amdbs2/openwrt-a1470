@@ -15,6 +15,10 @@ Linux (OpenWrt, kernel 6.18) on the 5th-generation AirPort Time Capsule (model A
 - **KFENCE** (sampled memory-safety checks) is enabled in the kernel.
 - **Security testing of the driver**: 8 hours of libFuzzer on the receive path (14.3 billion runs, no report), a version instrumented with UBSan run on the unit with no report, then 12,085 malformed 802.11 frames sent over the air to the running access point: no crash, no KFENCE or kernel warning.
 
+## v0.2.1
+
+Documentation only: [`docs/publication/provenance.md`](docs/publication/provenance.md) now states a further limit of the clean-room method. The driver code is written by a language model, whose training data cannot be proven free of Broadcom code. No code change: images and the Wi-Fi package built with v0.2 stay valid.
+
 ## Fixes in v0.1.2
 
 If you built an image with v0.1 or v0.1.1, rebuild it with v0.1.2.
