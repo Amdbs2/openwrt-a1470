@@ -1,0 +1,1 @@
+ac_clm=1 ac_tssi_idle=1 ac_txpwr_loop=1 ac_txpwr_loop_wide=1 ac_txpwr_loop_2g=1 ac_txpwr_win=0 ac_tx_gain_idx=40 ac_max_bw=80 ac_stats_s=60 ac_ldpc=1 ac_rx_napi=2 ac_tx_batch=1 ac_tx_fast=1 ac_amsdu_tx=1 ac_iqcal=7 ac_iqcal_rx_idx=10,0 ac_iqcal_tx_idx=20,20 ac_rx_csum=1 ac_tx_push=3 ac_tx_depth=254 ac_ampdu_burst=1 ac_rx_ring=128 ac_tx_fraglist=1 ac_amsdu_rx=4 ac_rx_fast=1

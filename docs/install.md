@@ -2,7 +2,7 @@
 
 *Version française : [installation.md](installation.md).* Background and design: [ADR 0005](adr/0005-selecteur-flash1-pied-flash0.md) (in French).
 
-This is v0.1: OpenWrt with Ethernet, USB and SATA. The Wi-Fi driver comes with v0.2. Tested on one A1470 running Apple firmware 7.7.3. Enabling SSH (step 1) has not been tried on other firmware versions.
+This is v0.2: OpenWrt with Ethernet, USB and SATA, and both Wi-Fi radios (step 7). Tested on one A1470 running Apple firmware 7.7.3. Enabling SSH (step 1) has not been tried on other firmware versions.
 
 ## Rules that keep the unit recoverable
 
@@ -67,15 +67,18 @@ You need five files `flash0.bin` to `flash4.bin`, and each `openssl` line must m
 git clone https://git.openwrt.org/openwrt/openwrt.git ~/openwrt-a1470
 cd ~/openwrt-a1470 && git checkout "$(cat <this repository>/openwrt/BASE)"
 git apply <this repository>/openwrt/a1470.patch
+cp -r <this repository>/openwrt/feed/brcmsmac-a1470 <this repository>/openwrt/feed/a1470-ubsan package/kernel/
+cp -r <this repository>/openwrt/feed/a1470-fwcutter package/utils/
 cd <this repository>
 podman build -t localhost/routeur-owrt:trixie -f outillage/openwrt/Containerfile outillage/openwrt
 export OWRT_SRC=~/openwrt-a1470
 bin/owrt ./scripts/feeds update -a && bin/owrt ./scripts/feeds install -a
-OWRT_SSH_KEY=~/.ssh/<your key>.pub bin/owrt-config outillage/openwrt/a1470-service-essai4.config
-bin/owrt make -j"$(nproc)"
+OWRT_SSH_KEY=~/.ssh/<your key>.pub outillage/openwrt/construit-service.sh
 ```
 
-`a1470-service-essai4.config` is the seed of the image in service (historical name): a light image, about 5.9 MB, that fits in `flash1` next to the copy of the Apple firmware (6 MB available). The development seed `a1470.config` gives an image too big for `flash1`. A full build takes one to two hours. The feeds are not pinned (`feeds update` takes the current ones), and the seed names two Wi-Fi packages of v0.2 that `defconfig` silently drops in v0.1. The margin in `flash1` is small (about 85 KB): if `construit.py` reports "blob Linux trop gros" (Linux image too big), remove packages from the seed. Of its output, only `bin/targets/bcm53xx/generic/*a1470*initramfs*.bin` is used (rule 3): OpenWrt runs from RAM, and settings are kept by `a1470-config sauve` in a small partition of `flash1`.
+`construit-service.sh` builds twice, in this order: first the full configuration (`a1470-service-complet.config`), which builds the Wi-Fi driver, the mac80211 stack, `hostapd` and `a1470-fwcutter` as modules and programs, from which it makes the **Wi-Fi package** (`~/openwrt-a1470/bin/a1470-paquet-wifi.sqfs`, step 7); then the light image (`a1470-service-essai4.config`, historical name), about 5.9 MB, which fits in `flash1` next to the copy of the Apple firmware (6 MB available) but has no room for the Wi-Fi. The image records the fingerprint of its kernel configuration, and the package carries the same one: the Wi-Fi service refuses a package built for another kernel, whose modules would crash the unit. **An image and the package of the same run go together.** The first run takes one to two hours; the logs are in `~/openwrt-a1470/logs/`.
+
+`a1470-ubsan` only serves a test build of the driver instrumented with UBSan; copying it changes nothing otherwise. The feeds are not pinned (`feeds update` takes the current ones). The margin in `flash1` is small (about 85 KB): if `construit.py` reports "blob Linux trop gros" (Linux image too big), remove packages from the light seed. Of the output, only `bin/targets/bcm53xx/generic/*a1470*initramfs*.bin` is used (rule 3): OpenWrt runs from RAM, and settings are kept by `a1470-config sauve` in a small partition of `flash1`.
 
 ## 4. Build and test the `flash1` image
 
@@ -124,17 +127,81 @@ Each path is the other's safety net; this is what saved the unit when the first 
 
 `linux-maj` and `reecrit` rewrite the selector itself: **during the write there is no fallback** (rule 5). Run them only with a bench-passed image, on a stable power supply, and wait for the verdict line.
 
+## 7. Wi-Fi
+
+The Wi-Fi driver, the mac80211 stack, `hostapd` and `a1470-fwcutter` do not fit in `flash1`: they come from the Wi-Fi package of step 3, written on a USB stick left in the unit. At each start the `a1470-wifi` service waits 60 s (SSH answers meanwhile), mounts the stick, checks the package against the fingerprint you pinned, runs `a1470-fwcutter`, then loads the driver and starts both access points. `a1470-fwcutter` extracts the d11 microcode and the chip's tables from the copy of the Apple firmware in `flash1` of **your** unit, into RAM: nothing of Apple's or Broadcom's is in this repository, in the image or in the package.
+
+1. **Write the package on a USB stick** (everything on the stick is erased; check the device name with `lsblk` first):
+
+   ```sh
+   sudo dd if=~/openwrt-a1470/bin/a1470-paquet-wifi.sqfs of=/dev/sdX bs=1M conv=fsync
+   ```
+
+   Plug the stick into the USB port of the unit.
+
+2. **Prepare the settings** from the examples in `outillage/openwrt/wifi-exemples/` (in French: [LISEZMOI.md](../outillage/openwrt/wifi-exemples/LISEZMOI.md)). Copy them to a private directory and set `ssid`, `wpa_passphrase` and `country_code` in `ap-5g.conf` and `ap-2g4.conf`. **Do change the example passphrase**: it is valid, and public. `parametres` holds the driver's tuned settings on a single line; keep it as is. Both access points join `br-lan`, the LAN bridge: Wi-Fi clients get their address from OpenWrt's DHCP server like wired ones.
+
+3. **Send them to the unit, pin the package and enable the service**, OpenWrt running:
+
+   ```sh
+   T=root@192.168.2.1
+   ssh $T 'mkdir -p /etc/a1470-wifi'
+   for f in parametres ap-5g.conf ap-2g4.conf; do ssh $T "cat > /etc/a1470-wifi/$f" < <your directory>/$f; done
+   ssh $T 'cat > /etc/a1470-wifi/paquet.sha256' < ~/openwrt-a1470/bin/a1470-paquet-wifi.sqfs.sha256
+   ssh $T ': > /etc/a1470-wifi/reseau-5g; : > /etc/a1470-wifi/reseau-2g4; touch /etc/a1470-wifi/actif; a1470-config sauve && reboot'
+   ```
+
+   The two empty `reseau-*` files keep the access points in `br-lan` (without them each one gets its own network, `192.168.50.0/24` and `192.168.51.0/24`). Without `paquet.sha256` no package is loaded: otherwise any stick plugged into the unit could load kernel modules.
+
+4. **Check**, about two minutes after the restart: `ssh $T 'logread | grep a1470-wifi'` must end with `a1470-wifi: en service` ("in service"), and both networks appear (5 GHz on channel 44 in 80 MHz, 2.4 GHz on channel 1).
+
+If it does not start, the log says why:
+
+- `aucun paquet Wi-Fi sur un support externe` ("no Wi-Fi package on an external medium"): stick missing, badly written, or seen more than 40 s after the service started.
+- `aucune empreinte épinglée` ("no pinned fingerprint") or `différente de l'épinglée` ("differs from the pinned one"): the pinned fingerprint is missing or is not the one of this stick (redo step 3 with the `.sha256` of the same build).
+- `paquet pour un autre noyau` ("package for another kernel"): the image in `flash1` and the stick come from two different builds. Write both from the same run of `construit-service.sh`.
+- `le démarrage précédent n'est pas arrivé au bout` ("the previous start did not finish"): the previous start began loading the driver and never finished (crash and restart). The service then loads nothing, so that a driver crash cannot make the unit restart in a loop. The same message follows a stop without crash at the previous start (`hostapd` refusing its configuration, for instance): look at that start's log first. To try again: `touch /etc/a1470-wifi/force && /etc/init.d/a1470-wifi start`, then `rm /etc/a1470-wifi/force`; **never save** (`a1470-config sauve`) while `force` exists, the safeguard would stay off. If it really is a crash, please report it with the log.
+- `chargement refusé` ("loading refused"): `insmod` refused a module (often an unknown parameter in `parametres`; details in `dmesg`).
+- `pas de radio enregistrée` ("no radio registered"): the driver loaded without bringing up a radio; see `dmesg | grep -i brcmsmac`, and the `a1470-fwcutter` line in the log (microcode extraction refused, `apple-bank` partition not found).
+- `… absent : wl5 non monté` (or `wl2`; "… missing: wl5 not set up"): an `ap-*.conf` file is missing from `/etc/a1470-wifi/`.
+- `hostapd` messages (`Line …`, `Could not …`): error in `ap-5g.conf` or `ap-2g4.conf` (passphrase under 8 characters, channel).
+- To skip the Wi-Fi once, run `touch /tmp/a1470-wifi-non` during the 60-second delay. To disable it, `rm /etc/a1470-wifi/actif && a1470-config sauve`.
+
+**Limits.** The service sets Linux's regulatory domain to `FR` (`iw reg set FR` in `/usr/sbin/a1470-wifi`): outside France, change that line and `country_code`. DFS channels (52 to 140) are not used. Transmit power starts at gain index 40, regulated by the driver's closed power loop and capped by Apple's own country table read from your firmware (`ac_clm=1`); it was checked to stay at or below the Apple firmware's level on one unit only. On Apple firmware 7.9.1 the extracted files are identical to 7.7.3 except that country table, whose reading by the driver has not been tried: if the driver's log at load (`dmesg | grep -i clm`) reports an error, set `ac_clm=0` in `parametres` (the Linux regulatory database still applies).
+
 ## Updating Linux
 
-Rebuild OpenWrt (step 3), rebuild the `flash1` image with the **same** `flash0.bin` (step 4), pass the bench, then, OpenWrt running:
+1. **Refresh the OpenWrt tree** with the new version of this repository (`git pull`), then reset the tree to OpenWrt as it was and apply the new patch; `bin/`, `build_dir/` and the other build outputs are kept, so the next build is shorter:
 
-```sh
-bin/borne-selecteur linux-maj
-```
+   ```sh
+   cd ~/openwrt-a1470
+   git reset -q --hard && git clean -fdq target/linux/bcm53xx package/kernel package/utils
+   git checkout "$(cat <this repository>/openwrt/BASE)"
+   git apply <this repository>/openwrt/a1470.patch
+   cp -r <this repository>/openwrt/feed/brcmsmac-a1470 <this repository>/openwrt/feed/a1470-ubsan package/kernel/
+   cp -r <this repository>/openwrt/feed/a1470-fwcutter package/utils/
+   cd <this repository>
+   export OWRT_SRC=~/openwrt-a1470
+   bin/owrt ./scripts/feeds update -a && bin/owrt ./scripts/feeds install -a
+   OWRT_SSH_KEY=~/.ssh/<your key>.pub outillage/openwrt/construit-service.sh
+   ```
 
-It reaches OpenWrt as `root@192.168.2.1` (`OWRT_HOST` for another address) with your SSH key: load it in your agent (`ssh-add ~/.ssh/<your key>`) or declare it in `~/.ssh/config`. It writes only the `selecteur` partition (selector and Linux), keeps your settings and the Apple copy, and reads everything back. During the write there is no fallback (rule 5).
+2. **Rebuild the `flash1` image** with the **same** `flash0.bin` and pass the bench (step 4).
+3. **With the Wi-Fi**: write the new package on a **second** USB stick (step 7.1), and pin it on the unit; the running Wi-Fi is not affected, and the old package will be refused from the next start on:
 
-The message `Unlocking …` printed by `mtd` under Linux is harmless: this flash chip has no lock bits, the kernel refuses the request.
+   ```sh
+   ssh root@192.168.2.1 'cat > /etc/a1470-wifi/paquet.sha256 && a1470-config sauve' < ~/openwrt-a1470/bin/a1470-paquet-wifi.sqfs.sha256
+   ```
+
+4. **Write Linux**, OpenWrt running:
+
+   ```sh
+   bin/borne-selecteur linux-maj
+   ```
+
+   It reaches OpenWrt as `root@192.168.2.1` (`OWRT_HOST` for another address) with your SSH key: load it in your agent (`ssh-add ~/.ssh/<your key>`) or declare it in `~/.ssh/config`. It writes only the `selecteur` partition (selector and Linux), keeps your settings and the Apple copy, and reads everything back. During the write there is no fallback (rule 5). The message `Unlocking …` printed by `mtd` under Linux is harmless: this flash chip has no lock bits, the kernel refuses the request.
+
+5. **Swap the sticks and restart**: unplug the old stick (the Wi-Fi stops: its programs run from it), plug the new one in, then `ssh root@192.168.2.1 reboot`. The new Linux only runs after this restart. Check as in step 7.4. If Linux does not start, see "If one path does not start" above.
 
 ## Going back to the original state
 
@@ -147,7 +214,3 @@ grep flash1.bin dumps/sauvegarde/SHA256SUMS      # both hashes must be equal bef
 ```
 
 At the next start the boot loader runs `flash1` (Apple), and ACPd should restore `flash0` from it. During the write there is no fallback (rule 5). Until you do this, the unit keeps starting Apple through the selector with the reset button.
-
-## Wi-Fi (v0.2)
-
-The Wi-Fi driver, `a1470-fwcutter` and the test tools come with v0.2, with their build steps (the package feed, a full build to record the kernel fingerprint, then the light image and a Wi-Fi package loaded from a USB stick by the `a1470-wifi` service). `a1470-fwcutter` extracts the microcode and tables from the Apple bank of your own unit on first start.

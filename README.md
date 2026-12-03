@@ -4,7 +4,16 @@
 
 Linux (OpenWrt, kernel 6.18) on the 5th-generation AirPort Time Capsule (model A1470, 2013), booted **without a serial console**, with both BCM4360 Wi-Fi radios driven by a new free driver. Apple stopped updating this device in 2019; it now runs as a router.
 
-> **Status, December 2026.** This first release (v0.1) covers the base system: the boot selector, OpenWrt with Ethernet, switch, USB, SATA, fans and LEDs. **The Wi-Fi driver is not in v0.1**; it comes in v0.2, see [Wi-Fi](#wi-fi). Tested on one A1470 only.
+> **Status, December 2026.** Release v0.2 adds the **Wi-Fi driver** for both radios, with `a1470-fwcutter` and the Wi-Fi service, to the base system of v0.1 (boot selector, OpenWrt with Ethernet, switch, USB, SATA, fans and LEDs). Tested on one A1470 only.
+
+## New in v0.2
+
+- **Wi-Fi on both radios**: the driver (`openwrt/feed/brcmsmac-a1470`), `a1470-fwcutter`, which extracts the microcode and the chip's tables from the Apple firmware of your own unit, and the `a1470-wifi` service, which loads them from a USB stick at start (the Wi-Fi does not fit in `flash1`). Install: [step 7 of the guide](docs/install.md#7-wi-fi).
+- **The Wi-Fi package is pinned** by a SHA-256 fingerprint stored on the unit: a stick that does not carry exactly the package you built is refused, instead of having its kernel modules loaded.
+- **One build script**, `outillage/openwrt/construit-service.sh`, makes the `flash1` image and the matching Wi-Fi package; the service refuses a package built for another kernel.
+- **Example settings** (`outillage/openwrt/wifi-exemples/`): the driver parameters in service on the author's unit and two `hostapd` files without secrets.
+- **KFENCE** (sampled memory-safety checks) is enabled in the kernel.
+- **Security testing of the driver**: 8 hours of libFuzzer on the receive path (14.3 billion runs, no report), a version instrumented with UBSan run on the unit with no report, then 12,085 malformed 802.11 frames sent over the air to the running access point: no crash, no KFENCE or kernel warning.
 
 ## Fixes in v0.1.2
 
@@ -21,7 +30,7 @@ If you built an image with v0.1 or v0.1.1, rebuild it with v0.1.2.
 | Ethernet, switch | WAN and three LAN ports; routing with NAT measured at 890 Mbit/s down and 821 Mbit/s up (1 Gbit/s fibre access) |
 | Both CPU cores | Yes (Apple's firmware uses only one) |
 | USB, SATA, fans, temperature, LEDs, reset button | Yes; the internal disk is seen, disk sharing is not set up |
-| Wi-Fi 5 GHz and 2.4 GHz (v0.2, not in this release) | Working with our driver (v0.2): 802.11ac VHT80, WPA2/WPA3 and 802.11w; 575 to 609 Mbit/s each way to a phone at 1 m, the same as Apple's firmware at the same spot |
+| Wi-Fi 5 GHz and 2.4 GHz | Working with our driver: 802.11ac VHT80, WPA2/WPA3 and 802.11w; 575 to 609 Mbit/s each way to a phone at 1 m, the same as Apple's firmware at the same spot |
 
 ## What we found on the unit
 
@@ -48,8 +57,7 @@ The same chip sits in the AirPort Extreme A1521, in Macs from about 2013 to 2015
 
 ### In progress
 
-- **v0.2, the Wi-Fi driver.** It already runs both radios as access points on the author's unit. Before publishing: build the Wi-Fi package with its install steps, pin the package by its SHA-256 (today the service loads kernel modules from the first USB stick that carries a package, which a person with physical access could abuse), and make the driver's tuned settings its defaults.
-- **Security of the driver.** A version instrumented with UBSan has run on the unit with no report. Still to do: fuzzing of the receive path (A-MSDU de-aggregation, descriptor and length parsing) with libFuzzer on a PC, then a session of malformed frames over the air, and KFENCE in the next image.
+- **The driver's tuned settings as its defaults**, so that `parametres` is no longer needed for full speed.
 - **CPU load.** At full Wi-Fi uplink, the core that serves the radios is about 90 % busy; zero-copy reception is written and being evaluated. Wired routing at 890 Mbit/s keeps the other core at 95 to 98 %.
 
 ### Missing
@@ -58,6 +66,8 @@ The same chip sits in the AirPort Extreme A1521, in Macs from about 2013 to 2015
 - **Country rules other than the EU** table, and any measurement of radiated power.
 - **The internal disk**: seen by Linux, but no file sharing or Time Machine service yet.
 - **A web interface** (LuCI is not in the image, to keep it small) and **ready-made images**: everything is built from source.
+- **Wi-Fi without a USB stick**: the driver and the mac80211 stack do not fit in `flash1` next to the copy of the Apple firmware.
+- **Country settings**: the Wi-Fi service sets the Linux regulatory domain to `FR`; it should follow the `country_code` of the `hostapd` files.
 - **A more robust boot**: a selector isolated in its own flash block and a hardware watchdog with a boot counter that falls back automatically.
 - **Other units and firmware versions**: only one A1470 with Apple firmware 7.7.3 has been tried.
 - **Unused hardware**: the current sensor and the accelerometer on I2C have no driver; the SoC's own thermal sensor reads a wrong value.
@@ -67,6 +77,9 @@ The same chip sits in the AirPort Extreme A1521, in Macs from about 2013 to 2015
 - **Upstream**: the A1470 board support (Ethernet) to OpenWrt first, then `a1470-fwcutter`, then the AC-PHY to Linux (`linux-wireless`), which will need the clean-room specifications to be published.
 - **Other BCM4360 devices** (AirPort Extreme A1521, Macs of 2013 to 2015, Northstar routers): the driver itself is generic, but it needs the chip's init tables from a firmware the user owns.
 - **A free d11 microcode**, the last closed piece of the Wi-Fi chain, as a long-term goal.
+- **Testing the SATA driver**: the internal disk is seen, but link speed, throughput, SMART status and spin-down have not been tested.
+- **LED handling**: the front LED already shows the unit's state; still to do are settings (off at night, choice of states) and Internet status.
+- **Power consumption**: read the current and power sensor (PAC171X, I2C) to measure what the unit draws, under Apple's firmware as under Linux.
 
 ## Install
 
@@ -74,16 +87,17 @@ Read [docs/install.md](docs/install.md) entirely first. In short: enable SSH on 
 
 **Risks.** You write the flash of a device with no serial console. Until the final switch the Apple firmware stays untouched and the tools read back every write and stop at the first mismatch; after it, each path is the other's fallback, but while the selector itself is being written there is none: a power cut at the wrong moment, or ignoring a rule of the guide, can leave the unit needing an SPI programmer (WSON-8 package). No warranty.
 
-**Radio rules.** The Wi-Fi driver is set for the European Union (country table "EU"), channels 1 to 13 and 36 to 48, never louder than Apple's firmware. Outside the EU, check your local rules first.
+**Radio rules.** The Wi-Fi driver is set for the European Union (country table "EU"), channels 1 to 13 and 36 to 48, never louder than Apple's firmware: the driver applies Apple's "EU" country table read from your firmware, and the Wi-Fi service sets Linux's regulatory domain to `FR` (change it elsewhere, [step 7](docs/install.md#7-wi-fi)). Outside the EU, check your local rules first.
 
 ## Layout
 
 | Path | Content |
 |---|---|
 | `openwrt/a1470.patch`, `openwrt/BASE` | everything added to OpenWrt (board, device tree, image, kernel fixes), against the OpenWrt commit in `BASE` |
-| `openwrt/feed/` (v0.2) | packages of this port: Wi-Fi driver, `a1470-fwcutter` |
+| `openwrt/feed/` | packages of this port: Wi-Fi driver, `a1470-fwcutter`, `a1470-ubsan` (UBSan handlers for a test build of the driver) |
 | `outillage/selecteur/` | the boot selector (ARM assembly), its image builder and an emulator bench |
-| `outillage/openwrt/` | build container, configuration seed, files added to the image |
+| `outillage/openwrt/` | build container and script, configuration seeds, files added to the image, Wi-Fi package and example settings |
+| `outillage/essais-ap/`, `outillage/flot-udp/` | access point and throughput test tools used during development (in French) |
 | `bin/` | build and install helpers |
 | `docs/` | decisions (`adr/`), research notes and guides, mostly in French |
 

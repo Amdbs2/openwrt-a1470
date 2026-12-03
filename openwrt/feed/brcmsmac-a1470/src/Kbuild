@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: ISC
+# Construction hors arbre de brcmutil et brcmsmac (paquet kmod-brcmsmac-a1470).
+obj-m += brcmutil/ brcmsmac/

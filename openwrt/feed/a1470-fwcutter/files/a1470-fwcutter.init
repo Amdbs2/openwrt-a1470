@@ -1,0 +1,23 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Extract the d11 microcode and the PHY/radio tables from the Apple bank
+# when they are missing or were written by another version of the tool.
+
+START=15
+
+DEST=/lib/firmware/brcm
+
+boot() {
+	local mtd
+
+	[ "$(cat "$DEST/a1470/.complete" 2>/dev/null)" = "$(/usr/sbin/a1470-fwcutter --stamp)" ] &&
+		return 0
+
+	mtd=$(awk -F: '/"apple-bank"/ { print $1 }' /proc/mtd)
+	[ -n "$mtd" ] || { logger -t a1470-fwcutter "no apple-bank partition"; return 1; }
+	/usr/sbin/a1470-fwcutter "/dev/$mtd" "$DEST" 2>&1 | logger -t a1470-fwcutter
+}
+
+start() {
+	boot
+}

@@ -7,6 +7,17 @@
 # ponté et routé, décision de l'humain du 26/11/2026.
 echo Y > /sys/module/kernel/parameters/gro_flist_nocsum 2>/dev/null
 
+# Somme UDP du GRO sautée pour les flux transités (correctif 821, image « 30a »,
+# 01/12/2026) : 800 Mb/s UDP acceptés au lieu de ~630, latence sous saturation
+# plus haute (charge-processeur-pistes.md, piste 3) ; fermé par défaut dans le noyau.
+echo Y > /sys/module/kernel/parameters/gro_flist_nocsum_udp 2>/dev/null
+
+# Points d'accès dans br-lan (27/11/2026) : fw4 écarte de la table de flux les
+# interfaces absentes à son chargement ; wl5 et wl2 naissent ~90 s plus tard
+# (a1470-wifi). On recharge le pare-feu une fois le Wi-Fi en service (5 min au plus).
+( i=0; while [ $i -lt 60 ] && ! dmesg | grep -q "a1470-wifi: en service"; do sleep 5; i=$((i+1)); done
+  fw4 -q reload ) > /dev/null 2>&1 &
+
 # Filet du SSH (plan de mise en service 1.1, 01/12/2026) : dropbear limité au
 # LAN (option Interface). Si rien n'écoute sur le port 22 deux minutes après le
 # démarrage, on retire l'option et on relance dropbear (rc.local n'est pas dans

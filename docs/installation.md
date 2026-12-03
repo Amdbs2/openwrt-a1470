@@ -2,7 +2,7 @@
 
 *English version: [install.md](install.md).* Raisons et conception : [ADR 0005](adr/0005-selecteur-flash1-pied-flash0.md).
 
-Ceci est la v0.1 : OpenWrt avec l'Ethernet, l'USB et le SATA. Le pilote Wi-Fi arrive avec la v0.2. Essayé sur une seule A1470, sous le firmware Apple 7.7.3. L'ouverture du SSH (étape 1) n'a pas été essayée sous d'autres versions du firmware.
+Ceci est la v0.2 : OpenWrt avec l'Ethernet, l'USB et le SATA, et les deux radios Wi-Fi (étape 7). Essayé sur une seule A1470, sous le firmware Apple 7.7.3. L'ouverture du SSH (étape 1) n'a pas été essayée sous d'autres versions du firmware.
 
 ## Règles qui gardent la borne récupérable
 
@@ -67,15 +67,18 @@ Il faut cinq fichiers, de `flash0.bin` à `flash4.bin`, et chaque ligne d'`opens
 git clone https://git.openwrt.org/openwrt/openwrt.git ~/openwrt-a1470
 cd ~/openwrt-a1470 && git checkout "$(cat <ce dépôt>/openwrt/BASE)"
 git apply <ce dépôt>/openwrt/a1470.patch
+cp -r <ce dépôt>/openwrt/feed/brcmsmac-a1470 <ce dépôt>/openwrt/feed/a1470-ubsan package/kernel/
+cp -r <ce dépôt>/openwrt/feed/a1470-fwcutter package/utils/
 cd <ce dépôt>
 podman build -t localhost/routeur-owrt:trixie -f outillage/openwrt/Containerfile outillage/openwrt
 export OWRT_SRC=~/openwrt-a1470
 bin/owrt ./scripts/feeds update -a && bin/owrt ./scripts/feeds install -a
-OWRT_SSH_KEY=~/.ssh/<votre clé>.pub bin/owrt-config outillage/openwrt/a1470-service-essai4.config
-bin/owrt make -j"$(nproc)"
+OWRT_SSH_KEY=~/.ssh/<votre clé>.pub outillage/openwrt/construit-service.sh
 ```
 
-`a1470-service-essai4.config` est la graine de l'image en service (nom historique) : une image allégée d'environ 5,9 Mo, qui tient dans `flash1` à côté de la copie du firmware Apple (6 Mo disponibles). La graine de développement `a1470.config` donne une image trop grosse pour `flash1`. Une construction complète prend une à deux heures. Les feeds ne sont pas figés (`feeds update` prend ceux du jour), et la graine cite deux paquets Wi-Fi de la v0.2 que `defconfig` écarte sans le dire en v0.1. La marge dans `flash1` est faible (environ 85 Ko) : si `construit.py` répond « blob Linux trop gros », retirer des paquets de la graine. De ce qu'elle produit, seul `bin/targets/bcm53xx/generic/*a1470*initramfs*.bin` sert (règle 3) : OpenWrt tourne en RAM, et les réglages sont gardés par `a1470-config sauve` dans une petite partition de `flash1`.
+`construit-service.sh` construit deux fois, dans cet ordre : d'abord la configuration complète (`a1470-service-complet.config`), qui construit le pilote Wi-Fi, la pile mac80211, `hostapd` et `a1470-fwcutter` en modules et programmes, dont il tire le **paquet Wi-Fi** (`~/openwrt-a1470/bin/a1470-paquet-wifi.sqfs`, étape 7) ; puis l'image allégée (`a1470-service-essai4.config`, nom historique), d'environ 5,9 Mo, qui tient dans `flash1` à côté de la copie du firmware Apple (6 Mo disponibles) mais n'a pas la place du Wi-Fi. L'image retient l'empreinte de la configuration de son noyau, et le paquet porte la même : le service Wi-Fi refuse un paquet construit pour un autre noyau, dont les modules planteraient la borne. **Une image et le paquet d'une même construction vont ensemble.** La première fois, compter une à deux heures ; journaux dans `~/openwrt-a1470/logs/`.
+
+`a1470-ubsan` ne sert qu'à une version d'essai du pilote instrumentée par UBSan ; le copier ne change rien d'autre. Les feeds ne sont pas figés (`feeds update` prend ceux du jour). La marge dans `flash1` est faible (environ 85 Ko) : si `construit.py` répond « blob Linux trop gros », retirer des paquets de la graine allégée. De ce qui est produit, seul `bin/targets/bcm53xx/generic/*a1470*initramfs*.bin` sert (règle 3) : OpenWrt tourne en RAM, et les réglages sont gardés par `a1470-config sauve` dans une petite partition de `flash1`.
 
 ## 4. Construire et essayer l'image de `flash1`
 
@@ -124,17 +127,81 @@ Chaque chemin est le filet de l'autre ; c'est ce qui a sauvé la borne quand le 
 
 `linux-maj` et `reecrit` réécrivent le sélecteur lui-même : **pendant l'écriture, il n'y a aucun secours** (règle 5). Ne les lancer qu'avec une image passée au banc, sur une alimentation stable, et attendre la ligne de verdict.
 
+## 7. Wi-Fi
+
+Le pilote Wi-Fi, la pile mac80211, `hostapd` et `a1470-fwcutter` ne tiennent pas dans `flash1` : ils viennent du paquet Wi-Fi de l'étape 3, écrit sur une clé USB laissée dans la borne. À chaque démarrage, le service `a1470-wifi` attend 60 s (le SSH répond pendant ce temps), monte la clé, compare le paquet à l'empreinte que vous avez épinglée, lance `a1470-fwcutter`, puis charge le pilote et démarre les deux points d'accès. `a1470-fwcutter` extrait le microcode d11 et les tables de la puce de la copie du firmware Apple dans `flash1` de **votre** borne, en RAM : rien d'Apple ni de Broadcom dans ce dépôt, dans l'image ou dans le paquet.
+
+1. **Écrire le paquet sur une clé USB** (tout ce qu'elle contient est effacé ; vérifier d'abord le nom du périphérique avec `lsblk`) :
+
+   ```sh
+   sudo dd if=~/openwrt-a1470/bin/a1470-paquet-wifi.sqfs of=/dev/sdX bs=1M conv=fsync
+   ```
+
+   Brancher la clé sur la prise USB de la borne.
+
+2. **Préparer les réglages** à partir des exemples de `outillage/openwrt/wifi-exemples/` ([LISEZMOI.md](../outillage/openwrt/wifi-exemples/LISEZMOI.md)). Les copier dans un dossier privé et régler `ssid`, `wpa_passphrase` et `country_code` dans `ap-5g.conf` et `ap-2g4.conf`. **Changer absolument la phrase d'exemple** : elle est valide, et publique. `parametres` porte les réglages du pilote sur une seule ligne ; le garder tel quel. Les deux points d'accès rejoignent `br-lan`, le pont du LAN : les postes Wi-Fi reçoivent leur adresse du serveur DHCP d'OpenWrt comme les postes câblés.
+
+3. **Les envoyer à la borne, épingler le paquet et activer le service**, OpenWrt en marche :
+
+   ```sh
+   T=root@192.168.2.1
+   ssh $T 'mkdir -p /etc/a1470-wifi'
+   for f in parametres ap-5g.conf ap-2g4.conf; do ssh $T "cat > /etc/a1470-wifi/$f" < <votre dossier>/$f; done
+   ssh $T 'cat > /etc/a1470-wifi/paquet.sha256' < ~/openwrt-a1470/bin/a1470-paquet-wifi.sqfs.sha256
+   ssh $T ': > /etc/a1470-wifi/reseau-5g; : > /etc/a1470-wifi/reseau-2g4; touch /etc/a1470-wifi/actif; a1470-config sauve && reboot'
+   ```
+
+   Les deux fichiers `reseau-*` vides gardent les points d'accès dans `br-lan` (sans eux, chacun reçoit son propre réseau, `192.168.50.0/24` et `192.168.51.0/24`). Sans `paquet.sha256`, aucun paquet n'est chargé : sinon, n'importe quelle clé branchée sur la borne pourrait faire charger des modules noyau.
+
+4. **Vérifier**, deux minutes environ après le redémarrage : `ssh $T 'logread | grep a1470-wifi'` doit finir par `a1470-wifi: en service`, et les deux réseaux apparaissent (5 GHz sur le canal 44 en 80 MHz, 2,4 GHz sur le canal 1).
+
+S'il ne démarre pas, le journal dit pourquoi :
+
+- `aucun paquet Wi-Fi sur un support externe` : clé absente, mal écrite, ou vue plus de 40 s après le démarrage du service.
+- `aucune empreinte épinglée` ou `différente de l'épinglée` : l'empreinte épinglée manque ou n'est pas celle de cette clé (refaire l'étape 3 avec le `.sha256` de la même construction).
+- `paquet pour un autre noyau` : l'image de `flash1` et la clé viennent de deux constructions différentes. Écrire les deux depuis le même passage de `construit-service.sh`.
+- `le démarrage précédent n'est pas arrivé au bout` : le démarrage précédent a commencé à charger le pilote sans finir (plantage et redémarrage). Le service ne charge alors rien, pour qu'un plantage du pilote ne fasse pas redémarrer la borne en boucle. Le même message suit un arrêt du service sans plantage au démarrage précédent (`hostapd` qui refuse sa configuration, par exemple) : regarder d'abord le journal de ce démarrage-là. Pour un nouvel essai : `touch /etc/a1470-wifi/force && /etc/init.d/a1470-wifi start`, puis `rm /etc/a1470-wifi/force` ; **ne jamais sauver** (`a1470-config sauve`) avec `force` présent, le garde-fou resterait coupé. Si c'est bien un plantage, merci de le signaler avec le journal.
+- `chargement refusé` : `insmod` a refusé un module (souvent un paramètre inconnu dans `parametres` ; détail dans `dmesg`).
+- `pas de radio enregistrée` : le pilote s'est chargé sans monter de radio ; voir `dmesg | grep -i brcmsmac`, et la ligne de `a1470-fwcutter` dans le journal (extraction du microcode refusée, partition `apple-bank` introuvable).
+- `… absent : wl5 non monté` (ou `wl2`) : un fichier `ap-*.conf` manque dans `/etc/a1470-wifi/`.
+- Messages de `hostapd` (`Line …`, `Could not …`) : erreur dans `ap-5g.conf` ou `ap-2g4.conf` (phrase de passe de moins de 8 caractères, canal).
+- Pour sauter le Wi-Fi une fois : `touch /tmp/a1470-wifi-non` pendant les 60 s d'attente. Pour le couper : `rm /etc/a1470-wifi/actif && a1470-config sauve`.
+
+**Limites.** Le service fixe le domaine réglementaire de Linux à `FR` (`iw reg set FR` dans `/usr/sbin/a1470-wifi`) : hors de France, changer cette ligne et `country_code`. Les canaux DFS (52 à 140) ne servent pas. La puissance d'émission part de l'indice de gain 40, réglée par la boucle fermée de puissance du pilote et plafonnée par la table de pays d'Apple lue dans votre firmware (`ac_clm=1`) ; qu'elle reste au niveau du firmware Apple ou en dessous n'a été vérifié que sur une borne. Sous le firmware Apple 7.9.1, les fichiers extraits sont identiques à ceux de la 7.7.3 sauf cette table de pays, dont la lecture par le pilote n'a pas été essayée : si le journal du pilote au chargement (`dmesg | grep -i clm`) signale une erreur, mettre `ac_clm=0` dans `parametres` (la base réglementaire de Linux s'applique toujours).
+
 ## Mettre Linux à jour
 
-Reconstruire OpenWrt (étape 3), reconstruire l'image de `flash1` avec **le même** `flash0.bin` (étape 4), passer le banc, puis, OpenWrt en marche :
+1. **Remettre à jour l'arbre OpenWrt** avec la nouvelle version de ce dépôt (`git pull`) : ramener l'arbre à OpenWrt tel quel, puis appliquer le nouveau patch ; `bin/`, `build_dir/` et les autres produits de construction restent, la construction suivante est donc plus courte :
 
-```sh
-bin/borne-selecteur linux-maj
-```
+   ```sh
+   cd ~/openwrt-a1470
+   git reset -q --hard && git clean -fdq target/linux/bcm53xx package/kernel package/utils
+   git checkout "$(cat <ce dépôt>/openwrt/BASE)"
+   git apply <ce dépôt>/openwrt/a1470.patch
+   cp -r <ce dépôt>/openwrt/feed/brcmsmac-a1470 <ce dépôt>/openwrt/feed/a1470-ubsan package/kernel/
+   cp -r <ce dépôt>/openwrt/feed/a1470-fwcutter package/utils/
+   cd <ce dépôt>
+   export OWRT_SRC=~/openwrt-a1470
+   bin/owrt ./scripts/feeds update -a && bin/owrt ./scripts/feeds install -a
+   OWRT_SSH_KEY=~/.ssh/<votre clé>.pub outillage/openwrt/construit-service.sh
+   ```
 
-Il joint OpenWrt en `root@192.168.2.1` (`OWRT_HOST` pour une autre adresse) avec votre clé SSH : la charger dans l'agent (`ssh-add ~/.ssh/<votre clé>`) ou la déclarer dans `~/.ssh/config`. Il n'écrit que la partition `selecteur` (sélecteur et Linux), garde vos réglages et la copie Apple, et relit tout. Pendant l'écriture, il n'y a aucun secours (règle 5).
+2. **Reconstruire l'image de `flash1`** avec **le même** `flash0.bin` et passer le banc (étape 4).
+3. **Avec le Wi-Fi** : écrire le nouveau paquet sur une **seconde** clé USB (étape 7.1) et l'épingler sur la borne ; le Wi-Fi en marche n'en est pas touché, et l'ancien paquet sera refusé dès le démarrage suivant :
 
-Le message `Unlocking …` affiché par `mtd` sous Linux est sans effet : cette puce n'a pas de verrous, le noyau refuse la demande.
+   ```sh
+   ssh root@192.168.2.1 'cat > /etc/a1470-wifi/paquet.sha256 && a1470-config sauve' < ~/openwrt-a1470/bin/a1470-paquet-wifi.sqfs.sha256
+   ```
+
+4. **Écrire Linux**, OpenWrt en marche :
+
+   ```sh
+   bin/borne-selecteur linux-maj
+   ```
+
+   Il joint OpenWrt en `root@192.168.2.1` (`OWRT_HOST` pour une autre adresse) avec votre clé SSH : la charger dans votre agent (`ssh-add ~/.ssh/<votre clé>`) ou la déclarer dans `~/.ssh/config`. Il n'écrit que la partition `selecteur` (sélecteur et Linux), garde vos réglages et la copie Apple, et relit tout. Pendant l'écriture, il n'y a aucun secours (règle 5). Le message `Unlocking …` de `mtd` sous Linux est sans conséquence : cette puce de flash n'a pas de verrous, le noyau refuse la demande.
+
+5. **Changer de clé et redémarrer** : débrancher l'ancienne clé (le Wi-Fi s'arrête : ses programmes tournent depuis elle), brancher la nouvelle, puis `ssh root@192.168.2.1 reboot`. Le nouveau Linux ne tourne qu'après ce redémarrage. Vérifier comme à l'étape 7.4. Si Linux ne démarre pas, voir « Si un des deux chemins ne démarre pas » plus haut.
 
 ## Revenir à l'état d'origine
 
@@ -147,7 +214,3 @@ grep flash1.bin dumps/sauvegarde/SHA256SUMS      # les deux empreintes doivent �
 ```
 
 Au démarrage suivant, l'amorceur lance `flash1` (Apple), et ACPd devrait restaurer `flash0` à partir d'elle. Pendant l'écriture, il n'y a aucun secours (règle 5). D'ici là, la borne continue de démarrer Apple par le sélecteur avec le bouton reset.
-
-## Wi-Fi (v0.2)
-
-Le pilote Wi-Fi, `a1470-fwcutter` et les outils d'essai arrivent avec la v0.2, avec leurs étapes de construction (le feed des paquets, une construction complète pour relever l'empreinte du noyau, puis l'image allégée et un paquet Wi-Fi chargé depuis une clé USB par le service `a1470-wifi`). `a1470-fwcutter` extrait le microcode et les tables de la banque Apple de votre propre borne au premier démarrage.

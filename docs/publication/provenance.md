@@ -29,6 +29,7 @@ Trois rôles séparés, tenus par des agents d'IA (Claude Code), sous la conduit
 
 - Le code garde quelques **constantes fonctionnelles** décrites par les specs : adresses de registres, coefficients de filtres de réception, seuils, valeurs écrites à l'initialisation. Ce sont des faits nécessaires au fonctionnement de la puce, pas de l'expression. Leur extraction par `a1470-fwcutter`, comme pour les tables, est à l'étude.
 - Les specs ne sont pas publiées pour l'instant : la séparation des rôles n'est donc pas vérifiable de l'extérieur. Leur publication sera réexaminée, notamment en vue d'un envoi à `linux-wireless`.
+- Le code du pilote renvoie à ces specs sous la forme « clean-room spec NN §x » (commentaires et messages de journal) : chaque renvoi désigne la spec non publiée d'où vient le passage. Ils sont gardés pour la maintenance et pour le jour où les specs seront publiées. Les étiquettes « Jn pass N » datent l'étape de mise au point du passage.
 - L'auteur n'est pas juriste. Cette page décrit une démarche de bonne foi, pas un avis juridique.
 
 ## English
@@ -58,4 +59,5 @@ Three separate roles, played by AI agents (Claude Code) under the author's direc
 
 - The code keeps some **functional constants** described by the specs: register addresses, RX filter coefficients, thresholds, init-time register values. These are facts needed to operate the chip, not expression; extracting them with `a1470-fwcutter`, like the tables, is being considered.
 - The specs are not published yet, so the role separation cannot be checked from outside. Publishing them will be reconsidered, especially before any submission to `linux-wireless`.
+- The driver code refers to these specs as "clean-room spec NN §x" (in comments and log messages): each reference names the unpublished spec the passage comes from. They are kept for maintenance and for the day the specs are published. The "Jn pass N" tags date the development step of the passage.
 - The author is not a lawyer. This page describes a good-faith process, not legal advice.

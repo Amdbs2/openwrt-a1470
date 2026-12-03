@@ -20,7 +20,10 @@ un() { local f; f=$(ls $1 2>/dev/null | head -n 1) || true; [ -n "$f" ] || { ech
 t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/modules" "$t/bin" "$t/firmware"
 strip="$(un "$src/staging_dir/toolchain-arm_cortex-a9_*/bin/arm-openwrt-linux-strip")"
-vmlinux="$(un "$n/linux-6.18.*/vmlinux")"
+# Référence d'âge des modules : Module.symvers, écrit à chaque compilation du
+# noyau, avant les modules. Pas vmlinux : la construction le relie de nouveau
+# à la fin pour y mettre l'initramfs, même sans changement du noyau.
+symvers="$(un "$n/linux-6.18.*/Module.symvers")"
 # Pilote construit avec A1470_UBSAN=1 (plan 3.3) : ses gestionnaires UBSan
 # (paquet a1470-ubsan) sont chargés juste avant lui.
 ubsan=
@@ -38,12 +41,12 @@ for m in "$n"/linux-6.18.*/lib/crc/crc8.ko "$n"/linux-6.18.*/lib/math/cordic.ko 
          $ubsan \
          "$n"/brcmsmac-a1470/brcmutil/brcmutil.ko "$n"/brcmsmac-a1470/brcmsmac/brcmsmac.ko; do
     f="$(un "$m")"; b="$(basename "$f" .ko)"
-    # Un module hors du noyau (mac80211, pilote) plus ancien que vmlinux a été
+    # Un module hors du noyau (mac80211, pilote) plus ancien que le noyau a été
     # construit contre un autre noyau : OpenWrt ne les reconstruit pas quand la
     # configuration du noyau change (panne du 23/11/2026 : cfg80211 chargé avec
     # une autre forme de struct net_device). Les nettoyer puis les reconstruire.
     case "$f" in "$n"/linux-6.18.*) ;; *)
-        [ "$f" -nt "$vmlinux" ] || { echo "$f est plus ancien que le noyau : bin/owrt make package/kernel/mac80211/clean package/kernel/brcmsmac-a1470/clean, puis compile" >&2; exit 1; } ;;
+        [ "$f" -nt "$symvers" ] || { echo "$f est plus ancien que le noyau : relancer outillage/openwrt/construit-service.sh (il reconstruit mac80211 et le pilote)" >&2; exit 1; } ;;
     esac
     "$strip" --strip-debug -o "$t/modules/$b.ko" "$f"
     echo "$b" >> "$t/modules/ordre"; i=$((i+1))
@@ -72,6 +75,13 @@ cp "$(un "$c/wireless-regdb-*/regulatory.db")" "$t/firmware/"
     echo "date=$(date +%F)"
     [ -z "$ubsan" ] || echo "ubsan=1"
 } > "$t/a1470-wifi.paquet"
+# Empreinte du contenu, à épingler sur la borne dans /etc/a1470-wifi/paquet.sha256
+# (même calcul que empreinte_paquet() de /usr/sbin/a1470-wifi)
+empreinte="$( (cd "$t" && find . -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum | cut -d' ' -f1)"
+[ -z "$(find "$t" -type l)" ] || { echo "le paquet contient des liens symboliques : refusés par a1470-wifi" >&2; exit 1; }
+[ -z "$(cd "$t" && find . -type f | grep -v '^\./[A-Za-z0-9._/-]*$')" ] || { echo "nom de fichier hors de [A-Za-z0-9._/-] : refusé par a1470-wifi" >&2; exit 1; }
 rm -f "$sortie"
 "$(un "$src/staging_dir/host/bin/mksquashfs4")" "$t" "$sortie" -comp xz -noappend -all-root -no-progress > /dev/null
+echo "$empreinte" > "$sortie.sha256"
 cat "$t/a1470-wifi.paquet"; ls -la "$sortie" | awk '{print $5 " octets : " $9}'
+echo "empreinte à épingler sur la borne : $empreinte ($sortie.sha256)"

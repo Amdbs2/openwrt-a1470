@@ -1,13 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Borne A1470 : les deux points d'accès (5 GHz sur bcma1:1, 2,4 GHz sur bcma2:1).
-#   a1470-wifi demarre | arrete | etat
+#   a1470-wifi demarre | arrete | etat | empreinte
 # Réglages dans /etc/a1470-wifi/ :
 #   actif          présent = mise en service au démarrage (init.d/a1470-wifi)
 #   delai          secondes d'attente avant de charger le pilote (défaut 60)
 #   parametres     paramètres du module brcmsmac, sur une ligne
 #   ap-5g.conf     configuration hostapd de la radio 5 GHz (interface=wl5)
 #   ap-2g4.conf    configuration hostapd de la radio 2,4 GHz (interface=wl2)
+#   paquet.sha256  empreinte épinglée du paquet Wi-Fi (voir paquet()) ; sans elle,
+#                  aucun paquet n'est chargé
 #   reseau-5g, reseau-2g4   préfixe IPv4 de chaque point d'accès (défaut
 #                  192.168.50 et 192.168.51) ; vide = pas d'adresse ni de DHCP
 # Le pilote, la pile mac80211, hostapd et iw viennent du paquet Wi-Fi d'un
@@ -30,7 +32,13 @@ bin() { for p in /usr/sbin /usr/bin $P/bin /tmp; do [ -x $p/$1 ] && { echo $p/$1
 # squashfs écrit tel quel sur un disque ou une partition. On attend le support
 # 40 s au plus, on monte le premier qui porte le fichier a1470-wifi.paquet, et
 # on refuse un paquet construit pour un autre noyau que celui de l'image
-# (/etc/a1470-noyau) : ses modules planteraient la borne.
+# (/etc/a1470-noyau) : ses modules planteraient la borne. Le paquet doit aussi
+# avoir l'empreinte épinglée dans $d/paquet.sha256 : sinon, n'importe quelle clé
+# branchée ferait charger des modules noyau (relecture de publication du
+# 01/12/2026). Empreinte = SHA-256 de la liste triée des SHA-256 de ses fichiers,
+# la même que celle qu'affiche outillage/openwrt/paquet-wifi.sh ; aucun lien
+# symbolique admis.
+empreinte_paquet() { (cd $P && find . -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum | cut -d' ' -f1; }
 paquet() {
 	[ -f $P/a1470-wifi.paquet ] && return 0
 	mkdir -p $P
@@ -48,6 +56,13 @@ paquet() {
 		n=$((n+1)); sleep 2
 	done
 	[ -f $P/a1470-wifi.paquet ] || { echo "aucun paquet Wi-Fi sur un support externe"; return 1; }
+	[ -z "$(find $P -type l)" ] || { echo "paquet refusé : il contient des liens symboliques"; umount $P; return 1; }
+	# Noms de fichiers simples seulement : un nom avec un blanc échapperait à
+	# l'empreinte (xargs le découpe, sha256sum n'écrit rien pour un nom absent).
+	[ -z "$(cd $P && find . -type f | grep -v '^\./[A-Za-z0-9._/-]*$')" ] || { echo "paquet refusé : nom de fichier hors de [A-Za-z0-9._/-]"; umount $P; return 1; }
+	e=$(empreinte_paquet); a=$(cut -d' ' -f1 $d/paquet.sha256 2>/dev/null)
+	[ -n "$a" ] || { echo "aucune empreinte épinglée ($d/paquet.sha256) : paquet refusé (le sien : $e)"; umount $P; return 1; }
+	[ "$e" = "$a" ] || { echo "empreinte du paquet ($e) différente de l'épinglée ($a) : refusé"; umount $P; return 1; }
 	k=$(sed -n 's/^noyau=//p' $P/a1470-wifi.paquet)
 	[ -n "$k" ] && [ "$k" = "$(cat /etc/a1470-noyau 2>/dev/null)" ] && return 0
 	echo "paquet pour un autre noyau ($k, image $(cat /etc/a1470-noyau 2>/dev/null || echo inconnue)) : refusé"
@@ -163,6 +178,10 @@ arrete)
 		for x in $h; do nft delete rule inet fw4 input handle $x; done
 		$IW dev $i del 2>/dev/null
 	done
+	;;
+empreinte)  # empreinte du paquet monté, à épingler : a1470-wifi empreinte > $d/paquet.sha256
+	[ -f $P/a1470-wifi.paquet ] || { echo "aucun paquet monté sur $P" >&2; exit 1; }
+	empreinte_paquet
 	;;
 etat)
 	IW=$(bin iw)
